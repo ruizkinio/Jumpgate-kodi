@@ -390,7 +390,7 @@ bool CUPnPPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
                 m_delegate->m_device, m_delegate->m_instance, m_delegate.get()));
             if (!started)
               m_logger->warn("OpenFile({}): failed to request initial position info",
-                                file.GetPath());
+                             file.GetPath());
             return started;
           },
           [&]
@@ -398,8 +398,7 @@ bool CUPnPPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
             const bool started = NPT_SUCCEEDED(m_control->GetMediaInfo(
                 m_delegate->m_device, m_delegate->m_instance, m_delegate.get()));
             if (!started)
-              m_logger->warn("OpenFile({}): failed to request initial media info",
-                                file.GetPath());
+              m_logger->warn("OpenFile({}): failed to request initial media info", file.GetPath());
             return started;
           },
           [&] { return StopRemotePlayback(); }, [&] { return VerifyRemotePlaybackStopped(); },
@@ -556,14 +555,16 @@ void CUPnPPlayer::Pause()
         m_control->Play(m_delegate->m_device, m_delegate->m_instance, "1", m_delegate.get()),
         failed);
     CDataCacheCore::GetInstance().SetSpeed(1.0, 1.0);
-    m_callback.OnPlayBackResumed();
+    if (auto callbackFile = GetCallbackFile())
+      m_callback.OnPlayBackResumedWithItem(*callbackFile);
   }
   else
   {
     NPT_CHECK_LABEL(
         m_control->Pause(m_delegate->m_device, m_delegate->m_instance, m_delegate.get()), failed);
     CDataCacheCore::GetInstance().SetSpeed(1.0, 0.0);
-    m_callback.OnPlayBackPaused();
+    if (auto callbackFile = GetCallbackFile())
+      m_callback.OnPlayBackPausedWithItem(*callbackFile);
   }
 
   return;
@@ -611,7 +612,7 @@ void CUPnPPlayer::Process()
     NPT_CHECK_POINTER_LABEL_SEVERE(m_delegate, failed);
     m_delegate->UpdatePositionInfo();
 
-    if (HasCallbackFile())
+    if (auto callbackFile = GetCallbackFile())
     {
       // Update player times
       CDataCacheCore& dataCacheCore = CDataCacheCore::GetInstance();
@@ -624,12 +625,12 @@ void CUPnPPlayer::Process()
       // Player may be paused or resumed from the target player, state needs to be synchronized to data cache core.
       if (IsPaused() && dataCacheCore.GetSpeed() > 0.0f)
       {
-        m_callback.OnPlayBackPaused();
+        m_callback.OnPlayBackPausedWithItem(*callbackFile);
         dataCacheCore.SetSpeed(1.0, 0.0);
       }
       else if (!IsPaused() && dataCacheCore.GetSpeed() == 0.0f)
       {
-        m_callback.OnPlayBackResumed();
+        m_callback.OnPlayBackResumedWithItem(*callbackFile);
         dataCacheCore.SetSpeed(1.0, 1.0);
       }
 
@@ -719,7 +720,8 @@ void CUPnPPlayer::SetSpeed(float speed)
     NPT_CHECK_LABEL(
         m_control->Play(m_delegate->m_device, m_delegate->m_instance, "1", m_delegate.get()),
         failed);
-    m_callback.OnPlayBackResumed();
+    if (auto callbackFile = GetCallbackFile())
+      m_callback.OnPlayBackResumedWithItem(*callbackFile);
     CDataCacheCore::GetInstance().SetSpeed(1.0, 1.0);
   }
   return;
@@ -739,10 +741,10 @@ void CUPnPPlayer::SetCallbackFile(const CFileItem& file)
   m_callbackFileItem = std::make_unique<CFileItem>(file);
 }
 
-bool CUPnPPlayer::HasCallbackFile() const
+std::unique_ptr<CFileItem> CUPnPPlayer::GetCallbackFile() const
 {
   std::lock_guard<std::mutex> lock(m_callbackFileMutex);
-  return m_callbackFileItem != nullptr;
+  return m_callbackFileItem ? std::make_unique<CFileItem>(*m_callbackFileItem) : nullptr;
 }
 
 std::unique_ptr<CFileItem> CUPnPPlayer::TakeCallbackFile()

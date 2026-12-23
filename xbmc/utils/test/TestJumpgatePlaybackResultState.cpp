@@ -101,6 +101,39 @@ TEST(TestJumpgatePlaybackResultState, ContinuationReplacesProvisionalResultWithF
   EXPECT_FALSE(state.Finish(4, 1, 2, false));
 }
 
+TEST(TestJumpgatePlaybackResultState, ExternalBackPersistsAcrossSameGenerationContinuation)
+{
+  CJumpgatePlaybackResultState state;
+  ASSERT_TRUE(state.Begin(5));
+  ASSERT_TRUE(state.RequestExternalBack(5));
+  EXPECT_TRUE(state.IsExternalBackRequested(5));
+
+  ASSERT_TRUE(state.Begin(5));
+  EXPECT_TRUE(state.IsExternalBackRequested(5));
+  EXPECT_FALSE(state.RequestExternalBack(4));
+
+  ASSERT_TRUE(state.Begin(6));
+  EXPECT_FALSE(state.IsExternalBackRequested(5));
+  EXPECT_FALSE(state.IsExternalBackRequested(6));
+}
+
+TEST(TestJumpgatePlaybackResultState, ExternalBackRequestDoesNotNeedLifecycleOwnership)
+{
+  CJumpgatePlaybackResultState state;
+  auto lifecycleOperation = state.BeginLifecycleOperation();
+  ASSERT_TRUE(state.Begin(lifecycleOperation, 6, "request-6"));
+
+  std::atomic<bool> requested{false};
+  std::thread requester(
+      [&] { requested.store(state.RequestExternalBack(6), std::memory_order_release); });
+  requester.join();
+
+  EXPECT_TRUE(requested.load(std::memory_order_acquire));
+  EXPECT_TRUE(state.IsExternalBackRequested(6));
+  ASSERT_TRUE(state.Finish(6, false));
+  EXPECT_FALSE(state.RequestExternalBack(6));
+}
+
 TEST(TestJumpgatePlaybackResultState, CapturedClockIsGenerationBoundAndTerminalExactlyOnce)
 {
   CJumpgatePlaybackResultState state;

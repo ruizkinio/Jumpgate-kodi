@@ -28,6 +28,28 @@ CJumpgatePlaybackAuthority::Event Admit(CJumpgatePlaybackAuthority& authority, u
 
 } // namespace
 
+TEST(TestJumpgatePlaybackAttemptState, ClassifiesGenerationReplacementAndContinuationExactly)
+{
+  EXPECT_EQ(ClassifyJumpgatePlaybackAttemptAdvance(0, 0, 0, 1),
+            JumpgatePlaybackAttemptAdvance::Invalid);
+  EXPECT_EQ(ClassifyJumpgatePlaybackAttemptAdvance(7, 11, 7, 11),
+            JumpgatePlaybackAttemptAdvance::Duplicate);
+  EXPECT_EQ(ClassifyJumpgatePlaybackAttemptAdvance(7, 11, 6, 12),
+            JumpgatePlaybackAttemptAdvance::Stale);
+  EXPECT_EQ(ClassifyJumpgatePlaybackAttemptAdvance(7, 11, 7, 10),
+            JumpgatePlaybackAttemptAdvance::Stale);
+  EXPECT_EQ(ClassifyJumpgatePlaybackAttemptAdvance(7, 11, 8, 1),
+            JumpgatePlaybackAttemptAdvance::NewGeneration);
+  EXPECT_EQ(ClassifyJumpgatePlaybackAttemptAdvance(7, 11, 7, 12),
+            JumpgatePlaybackAttemptAdvance::Continuation);
+
+  EXPECT_FALSE(SelectJumpgatePublishedAttemptToken(7, 11, 6));
+  EXPECT_FALSE(SelectJumpgatePublishedAttemptToken(7, 0, 7));
+  const auto published = SelectJumpgatePublishedAttemptToken(7, 11, 7);
+  ASSERT_TRUE(published);
+  EXPECT_EQ(*published, 11U);
+}
+
 TEST(TestJumpgatePlaybackAttemptState, DeferredOpenNextFailureCancelsBoundAdmissionExactlyOnce)
 {
   CJumpgatePlaybackAuthority authority;

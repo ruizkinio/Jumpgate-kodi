@@ -40,6 +40,23 @@ enum class JumpgatePlaybackOpenMode : uint8_t
   Deferred,
 };
 
+enum class JumpgatePlaybackAttemptAdvance : uint8_t
+{
+  Invalid,
+  Duplicate,
+  Stale,
+  NewGeneration,
+  Continuation,
+};
+
+JumpgatePlaybackAttemptAdvance ClassifyJumpgatePlaybackAttemptAdvance(uint64_t currentGeneration,
+                                                                      uint64_t currentToken,
+                                                                      uint64_t nextGeneration,
+                                                                      uint64_t nextToken);
+std::optional<uint64_t> SelectJumpgatePublishedAttemptToken(uint64_t currentGeneration,
+                                                            uint64_t currentToken,
+                                                            uint64_t terminalGeneration);
+
 class CJumpgatePlaybackAttemptState final
 {
 public:

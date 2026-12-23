@@ -2700,8 +2700,17 @@ def verify_native_back_wiring():
         "if (nestedKodiUiVisible)",
         "return ExecuteKodiBackCommand(false)",
         "if (osdVisible)",
-        "CancelPendingExternalPlaybackFromBack()",
-        "ExitExternalPlaybackForBack(payload.playbackToken)",
+        "RequestExternalBack(payload.playbackGeneration)",
+        "ConvergeExternalPlaybackBack(payload.playbackGeneration)",
+    )
+    back_convergence = extract_braced_block(
+        app_source, "bool CXBMCApp::ConvergeExternalPlaybackBack("
+    )
+    require_in_order(
+        back_convergence,
+        "TryBeginLifecycleOperation()",
+        "ResolveExternalPlaybackBack(*lifecycleOperation",
+        "ExitExternalPlaybackForBack(activePlaybackToken",
         "g_application.OnAction(CAction(ACTION_STOP))",
     )
     external_exit = extract_braced_block(
@@ -2913,9 +2922,10 @@ def verify_native_back_wiring():
     require_in_order(
         external_back,
         "m_externalPlayerMode.load",
-        "CancelPendingExternalPlaybackFromBack()",
         "QueueBackCommand(BackCommand::EXTERNAL_BACK",
     )
+    if "ResolveExternalPlaybackBack" in external_back:
+        raise AssertionError("external Back must unwind Kodi UI before pending playback cancellation")
     queued_executor = extract_braced_block(
         app_source, "bool CXBMCApp::ExecuteQueuedBackCommand("
     )
@@ -2928,7 +2938,8 @@ def verify_native_back_wiring():
         "GetDialog(WINDOW_DIALOG_VIDEO_OSD)",
         "videoOsd->IsDialogRunning()",
         "videoOsd->Close(true)",
-        "g_application.OnAction(CAction(ACTION_STOP));",
+        "RequestExternalBack(payload.playbackGeneration)",
+        "ConvergeExternalPlaybackBack(payload.playbackGeneration)",
     )
     if "ACTION_FULLSCREEN" in queued_executor:
         raise AssertionError(
@@ -2991,14 +3002,14 @@ def verify_native_back_wiring():
     if "SendMsg(" in playback_executor or "payload.item.release()" in playback_executor:
         raise AssertionError("queued playback retains a blocking or raw media hand-off")
     pending_cancel = extract_braced_block(
-        app_source, "bool CXBMCApp::CancelPendingExternalPlaybackFromBack("
+        app_source, "bool CXBMCApp::ResolveExternalPlaybackBack("
     )
     require_in_order(
         pending_cancel,
-        "m_playbackResultState.CurrentGeneration()",
-        "CancelPendingAdmission(generation)",
+        "m_playbackResultState.CurrentOwner(lifecycleOperation)",
+        "authorityTransaction.ResolveBack(generation)",
         "m_playbackResultState.Finish",
-        "QueueExternalPlayerResult",
+        "QueueBackCommand(BackCommand::CANCEL_PENDING_PLAYBACK",
     )
     input_header = INPUT_MANAGER_HEADER.read_text(encoding="utf-8")
     input_source = INPUT_MANAGER_SOURCE.read_text(encoding="utf-8")
@@ -3584,11 +3595,20 @@ def verify_back_lifecycle_rejection_contract():
     require_in_order(
         queued_back,
         "videoOsd->IsDialogRunning()",
-        "CancelPendingExternalPlaybackFromBack",
+        "RequestExternalBack(payload.playbackGeneration)",
+        "ConvergeExternalPlaybackBack(payload.playbackGeneration)",
+    )
+    back_convergence = extract_braced_block(
+        app_source, "bool CXBMCApp::ConvergeExternalPlaybackBack("
+    )
+    require_in_order(
+        back_convergence,
+        "TryBeginLifecycleOperation()",
+        "ResolveExternalPlaybackBack",
         "ACTION_STOP",
     )
     if "m_playbackResultState.BeginLifecycleOperation()" in extract_braced_block(
-        app_source, "bool CXBMCApp::CancelPendingExternalPlaybackFromBack("
+        app_source, "bool CXBMCApp::ConvergeExternalPlaybackBack("
     ):
         raise AssertionError("Back cancellation can block on the playback lifecycle mutex")
 
