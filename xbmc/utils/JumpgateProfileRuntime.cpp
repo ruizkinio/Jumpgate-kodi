@@ -182,6 +182,15 @@ ProfileMutationResult CJumpgateProfileRuntime::SetPairingOrigin(const std::strin
   return RefreshAfterMutationLocked(error);
 }
 
+ProfileMutationResult CJumpgateProfileRuntime::ResetPairingOrigin(std::string& error)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  error.clear();
+  if (!EnsureInitializedLocked(error) || !m_store.ResetPairingOrigin(m_document, error))
+    return {ProfileMutationStatus::NotCommitted};
+  return RefreshAfterMutationLocked(error);
+}
+
 bool CJumpgateProfileRuntime::EnsureInitializedLocked(std::string& error)
 {
   return m_initialized || ReloadLocked(error);

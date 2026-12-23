@@ -3715,6 +3715,154 @@ void CXBMCApp::ShowJumpgateProfilePicker(bool removeProfile)
       4000, true);
 }
 
+void CXBMCApp::ShowJumpgateBridgeOriginManager()
+{
+  bool canMutateProfile = false;
+  {
+    auto authorityTransaction = m_playbackAuthority.BeginTransaction();
+    canMutateProfile = authorityTransaction.CanMutateProfile();
+  }
+  if (!canMutateProfile)
+  {
+    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, "Jumpgate",
+                                          "Stop playback before changing the Bridge server", 4000,
+                                          true);
+    return;
+  }
+
+  auto isPairingActive = [this]()
+  {
+    std::shared_ptr<KODI::JUMPGATE::CJumpgatePairingCoordinator> coordinator;
+    {
+      std::unique_lock lock(m_pairingMutex);
+      coordinator = m_pairingCoordinator;
+    }
+    if (!coordinator)
+      return false;
+    const auto stage = coordinator->GetSnapshot().stage;
+    return stage == KODI::JUMPGATE::JumpgatePairingStage::Issuing ||
+           stage == KODI::JUMPGATE::JumpgatePairingStage::AwaitingActivation ||
+           stage == KODI::JUMPGATE::JumpgatePairingStage::Applying;
+  };
+  if (isPairingActive())
+  {
+    CGUIDialogKaiToast::QueueNotification(
+        CGUIDialogKaiToast::Warning, "Jumpgate",
+        "Finish or cancel active pairing before changing the Bridge server", 4000, true);
+    return;
+  }
+
+  if (!InitializeJumpgateProfileRuntime())
+    return;
+
+  const std::string currentOrigin = m_jumpgateProfileRuntime->GetPairingOrigin();
+  const std::string displayOrigin = KODI::JUMPGATE::RedactBridgeForDisplay(currentOrigin);
+  CGUIDialogSelect* dialog =
+      CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(
+          WINDOW_DIALOG_SELECT);
+  if (!dialog)
+    return;
+  dialog->Reset();
+  dialog->SetHeading(CVariant{"Bridge Server (" + displayOrigin + ")"});
+  dialog->Add("Enter Custom HTTPS Bridge Origin");
+  dialog->Add("Reset to Default Bridge");
+  dialog->Open();
+  if (!dialog->IsConfirmed())
+    return;
+
+  const int selected = dialog->GetSelectedItem();
+  bool resetToDefault = false;
+  std::string normalizedOrigin;
+  if (selected == 0)
+  {
+    std::string input =
+        KODI::JUMPGATE::IsValidPairingOrigin(currentOrigin, false) ? currentOrigin : "";
+    if (!CGUIKeyboardFactory::ShowAndGetInput(
+            input, CVariant{"Custom HTTPS Bridge Origin (e.g. https://bridge.example.com)"}, true))
+    {
+      ClearSensitiveString(input);
+      return;
+    }
+    std::string validationError;
+    const bool valid =
+        KODI::JUMPGATE::NormalizeCustomBridgeOriginInput(input, normalizedOrigin, validationError);
+    ClearSensitiveString(input);
+    if (!valid)
+    {
+      CGUIDialogOK::ShowAndGetInput(
+          CVariant{"Invalid Bridge Server"}, CVariant{validationError},
+          CVariant{"Use an exact HTTPS origin with no path, query, or credentials."},
+          CVariant{"Example: https://bridge.example.com"});
+      return;
+    }
+  }
+  else if (selected == 1)
+  {
+    if (!CGUIDialogYesNo::ShowAndGetInput(
+            CVariant{"Reset Bridge Server"},
+            CVariant{"Use default Bridge server (" +
+                     std::string(KODI::JUMPGATE::DEFAULT_PAIRING_ORIGIN) +
+                     ") for new pairings?"}))
+    {
+      return;
+    }
+    resetToDefault = true;
+  }
+  else
+  {
+    return;
+  }
+
+  if (isPairingActive())
+  {
+    CGUIDialogKaiToast::QueueNotification(
+        CGUIDialogKaiToast::Warning, "Jumpgate",
+        "Finish or cancel active pairing before changing the Bridge server", 4000, true);
+    return;
+  }
+
+  std::string error;
+  const auto transitionToken = BeginJumpgateProfileAuthorityTransition(error);
+  if (!transitionToken)
+  {
+    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, "Jumpgate", error, 5000,
+                                          true);
+    return;
+  }
+  PrepareJumpgateProfileAuthorityTransition();
+  const auto mutationResult =
+      resetToDefault ? m_jumpgateProfileRuntime->ResetPairingOrigin(error)
+                     : m_jumpgateProfileRuntime->SetPairingOrigin(normalizedOrigin, false, error);
+  const bool changed = mutationResult.IsCommitted();
+  if (mutationResult.status == KODI::JUMPGATE::ProfileMutationStatus::CommittedRefreshFailed)
+  {
+    std::string reloadError;
+    const std::string refreshMessage =
+        m_jumpgateProfileRuntime->Reload(reloadError)
+            ? "Bridge server updated and local authority was reloaded"
+            : "Bridge server updated; authority failed closed and reload remains pending: " +
+                  reloadError;
+    if (!error.empty())
+      error += "; ";
+    error += refreshMessage;
+  }
+  FinishJumpgateProfileAuthorityTransition(*transitionToken, changed);
+  if (!changed)
+  {
+    CGUIDialogKaiToast::QueueNotification(
+        CGUIDialogKaiToast::Error, "Jumpgate",
+        error.empty() ? "Bridge server update failed" : error, 5000, true);
+    return;
+  }
+
+  const std::string successMessage =
+      resetToDefault ? "Bridge server reset to default"
+                     : "Bridge server updated: " + normalizedOrigin;
+  CGUIDialogKaiToast::QueueNotification(
+      error.empty() ? CGUIDialogKaiToast::Info : CGUIDialogKaiToast::Warning, "Jumpgate",
+      error.empty() ? successMessage : error, 5000, true);
+}
+
 void CXBMCApp::ShowJumpgateProfileManager()
 {
   CGUIDialogSelect* dialog =
@@ -3729,6 +3877,7 @@ void CXBMCApp::ShowJumpgateProfileManager()
   dialog->Add("Forget Profile");
   dialog->Add("Use Unpaired Local Mode");
   dialog->Add("Show Saved Profiles");
+  dialog->Add("Advanced: Bridge Server (Self-Hosted)");
   dialog->Add("Release Validation (Maintainers Only)");
   dialog->Open();
   if (!dialog->IsConfirmed())
@@ -3752,6 +3901,9 @@ void CXBMCApp::ShowJumpgateProfileManager()
       HandleJumpgateManagerCommand("show");
       break;
     case 5:
+      ShowJumpgateBridgeOriginManager();
+      break;
+    case 6:
       ShowJumpgateReleaseValidationManager();
       break;
     default:
@@ -3774,6 +3926,11 @@ void CXBMCApp::HandleJumpgateManagerCommand(const std::string& command)
   if (command == "remove")
   {
     ShowJumpgateProfilePicker(true);
+    return;
+  }
+  if (command == "bridge")
+  {
+    ShowJumpgateBridgeOriginManager();
     return;
   }
   if (command == "menu")
@@ -3889,7 +4046,8 @@ void CXBMCApp::ShowSettingsDialog()
   dialog->Add("Subtitle Languages (" + GetSettingString("subtitle_languages", "en") + ")");
   dialog->Add(active.selected ? "Trakt (managed by active profile)"
                               : "Trakt (pair a Jumpgate profile)");
-  dialog->Add("OpenSubtitles Account");
+  dialog->Add(active.selected ? "OpenSubtitles (managed by active profile)"
+                              : "OpenSubtitles Account");
   dialog->Add("About Jumpgate");
   active.ClearSecrets();
 
@@ -3941,6 +4099,18 @@ void CXBMCApp::ShowSettingsDialog()
     }
     case 3: // OpenSubtitles Account
     {
+      KODI::JUMPGATE::ActiveProfile current;
+      if (m_jumpgateProfileRuntime)
+        current = m_jumpgateProfileRuntime->GetActive();
+      if (current.selected)
+      {
+        current.ClearSecrets();
+        CGUIDialogKaiToast::QueueNotification(
+            CGUIDialogKaiToast::Info, "Jumpgate",
+            "Subtitles are managed by the active paired Jumpgate profile", 5000, true);
+        break;
+      }
+      current.ClearSecrets();
       if (m_subtitleDownloader)
       {
         // Reinitialize will re-prompt for credentials
@@ -3949,6 +4119,12 @@ void CXBMCApp::ShowSettingsDialog()
         CGUIDialogKaiToast::QueueNotification(
             CGUIDialogKaiToast::Info, "Jumpgate",
             "OpenSubtitles will prompt for credentials on next play", 3000, true);
+      }
+      else
+      {
+        CGUIDialogKaiToast::QueueNotification(
+            CGUIDialogKaiToast::Info, "Jumpgate",
+            "OpenSubtitles is only used in unpaired external playback", 4000, true);
       }
       break;
     }

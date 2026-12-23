@@ -286,6 +286,7 @@ public:
   void HandleJumpgateManagerCommand(const std::string& command);
   void ShowJumpgateProfileManager();
   void ShowJumpgateProfilePicker(bool removeProfile);
+  void ShowJumpgateBridgeOriginManager();
   void ShowSettingsDialog();
   std::string GetSettingString(const std::string& key, const std::string& defaultVal = "") const;
   bool GetSettingBool(const std::string& key, bool defaultVal = true) const;

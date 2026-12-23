@@ -343,6 +343,8 @@ TEST(TestJumpgateProfileRuntime, MutationsRefreshActiveAndMetadataSnapshots)
   EXPECT_FALSE(runtime.GetActive().traktEnabled);
   ASSERT_TRUE(runtime.SetPairingOrigin("https://pairing.example", false, error)) << error;
   EXPECT_EQ(runtime.GetPairingOrigin(), "https://pairing.example");
+  ASSERT_TRUE(runtime.ResetPairingOrigin(error)) << error;
+  EXPECT_EQ(runtime.GetPairingOrigin(), DEFAULT_PAIRING_ORIGIN);
 
   ASSERT_TRUE(runtime.ForgetLocal(PROFILE_A, DEVICE_A, error).IsFullyApplied()) << error;
   EXPECT_FALSE(runtime.GetActive().selected);
@@ -404,6 +406,8 @@ TEST(TestJumpgateProfileRuntime, EveryMutationReportsCommittedRefreshFailure)
   expectRefreshFailure(
       [](auto& runtime, auto& error)
       { return runtime.SetPairingOrigin("https://pairing.example", false, error); });
+  expectRefreshFailure([](auto& runtime, auto& error)
+                       { return runtime.ResetPairingOrigin(error); });
 }
 
 TEST(TestJumpgateProfileRuntime, ClearActiveReturnsStructuredCommittedOutcome)
@@ -497,4 +501,33 @@ TEST(TestJumpgateProfileRuntime, ConcurrentReadsAndMutationsRemainConsistent)
   for (std::thread& reader : readers)
     reader.join();
   EXPECT_TRUE(valid.load());
+}
+
+TEST(TestJumpgateProfileRuntime, CustomPairingOriginIsolatesNewPairingWithoutMutatingProfiles)
+{
+  RuntimeProfileStorage storage;
+  RuntimeCredentialStore credentials;
+  CJumpgateProfileRuntime runtime(storage, credentials);
+  std::string error;
+
+  ASSERT_TRUE(StorePair(runtime, PROFILE_A, DEVICE_A, TOKEN_A, CONFIG_A, 1, error)) << error;
+  ASSERT_TRUE(runtime.SetPairingOrigin("https://selfhosted.example", false, error)) << error;
+  EXPECT_EQ(runtime.GetPairingOrigin(), "https://selfhosted.example");
+  EXPECT_EQ(runtime.GetActive().bridgeOrigin, ORIGIN);
+
+  CVariant customPair = PairingResponse(PROFILE_B, DEVICE_B, TOKEN_B, CONFIG_B);
+  customPair["bridgeOrigin"] = "https://selfhosted.example";
+  customPair["bridgeBaseUrl"] = std::string("https://selfhosted.example/_c/") + CONFIG_B;
+  ASSERT_TRUE(
+      runtime.StorePairingResponse(customPair, runtime.GetPairingOrigin(), false, 2, error))
+      << error;
+  EXPECT_EQ(runtime.GetActive().profileId, PROFILE_B);
+  EXPECT_EQ(runtime.GetActive().bridgeOrigin, "https://selfhosted.example");
+
+  ASSERT_TRUE(runtime.ResetPairingOrigin(error)) << error;
+  EXPECT_EQ(runtime.GetPairingOrigin(), DEFAULT_PAIRING_ORIGIN);
+  EXPECT_EQ(runtime.GetActive().bridgeOrigin, "https://selfhosted.example");
+
+  ASSERT_TRUE(runtime.SelectActive(PROFILE_A, error)) << error;
+  EXPECT_EQ(runtime.GetActive().bridgeOrigin, ORIGIN);
 }

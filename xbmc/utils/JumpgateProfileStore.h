@@ -19,6 +19,7 @@ namespace KODI::JUMPGATE
 
 constexpr int PROFILE_SCHEMA_VERSION = 2;
 constexpr int CREDENTIAL_SCHEMA_VERSION = 1;
+constexpr const char* DEFAULT_PAIRING_ORIGIN = "https://jumpgate-bridge.fly.dev";
 
 struct PairingRedemption
 {
@@ -153,6 +154,7 @@ public:
                         const std::string& origin,
                         bool allowInsecureLoopback,
                         std::string& error);
+  bool ResetPairingOrigin(ProfileDocument& document, std::string& error);
 
 private:
   bool SaveCandidate(ProfileDocument& document, ProfileDocument& candidate, std::string& error);
@@ -171,6 +173,9 @@ bool IsValidPairingOrigin(const std::string& origin, bool allowInsecureLoopback)
 bool NormalizePairingOrigin(const std::string& origin,
                             bool allowInsecureLoopback,
                             std::string& normalized);
+bool NormalizeCustomBridgeOriginInput(const std::string& rawInput,
+                                      std::string& normalized,
+                                      std::string& error);
 std::string RedactBridgeForDisplay(const std::string& origin);
 
 } // namespace KODI::JUMPGATE

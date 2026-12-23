@@ -86,6 +86,7 @@ public:
   ProfileMutationResult SetPairingOrigin(const std::string& origin,
                                          bool allowInsecureLoopback,
                                          std::string& error);
+  ProfileMutationResult ResetPairingOrigin(std::string& error);
 
 private:
   bool EnsureInitializedLocked(std::string& error);
