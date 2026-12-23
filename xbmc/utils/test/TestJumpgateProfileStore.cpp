@@ -529,3 +529,60 @@ TEST(TestJumpgateProfileStore, SettingsClearRevocationAndForgetAreProfileScoped)
   EXPECT_NE(FindProfile(document, PROFILE_B), nullptr);
   EXPECT_EQ(credentials.records.size(), 1u);
 }
+
+TEST(TestJumpgateProfileStore, CustomBridgeOriginInputRequiresExactHttpsOriginAndResetsCleanly)
+{
+  std::string normalized;
+  std::string error;
+
+  ASSERT_TRUE(NormalizeCustomBridgeOriginInput("  HTTPS://SelfHosted.Example.COM:8443/  ",
+                                               normalized, error))
+      << error;
+  EXPECT_EQ(normalized, "https://selfhosted.example.com:8443");
+  ASSERT_TRUE(NormalizeCustomBridgeOriginInput("https://bridge.example.org", normalized, error))
+      << error;
+  EXPECT_EQ(normalized, "https://bridge.example.org");
+
+  for (const char* rejected : {"",
+                               "   ",
+                               "http://bridge.example.org",
+                               "http://localhost:7515",
+                               "http://127.0.0.1:7515",
+                               "ftp://bridge.example.org",
+                               "https://bridge.example.org//",
+                               "https://bridge.example.org/configure",
+                               "https://bridge.example.org/configure/",
+                               "https://bridge.example.org?token=secret",
+                               "https://bridge.example.org#frag",
+                               "https://user:secretpass@bridge.example.org",
+                               "https://bridge.example.org:99999",
+                               "bridge.example.org"})
+  {
+    EXPECT_FALSE(NormalizeCustomBridgeOriginInput(rejected, normalized, error)) << rejected;
+    EXPECT_TRUE(normalized.empty()) << rejected;
+    EXPECT_FALSE(error.empty()) << rejected;
+    EXPECT_EQ(error.find("secretpass"), std::string::npos);
+    EXPECT_EQ(error.find("token=secret"), std::string::npos);
+  }
+
+  FakeProfileStorage metadata;
+  FakeCredentialStore credentials;
+  CJumpgateProfileStore store(metadata, credentials);
+  ProfileDocument document;
+  ASSERT_TRUE(store.Load(document, error)) << error;
+  EXPECT_EQ(document.pairingOrigin, DEFAULT_PAIRING_ORIGIN);
+
+  PairingPayload first = ParsePair(PairingResponse(PROFILE_A, DEVICE_A, TOKEN_A, CONFIG_A));
+  ASSERT_TRUE(store.StorePairing(document, first, 1000, error)) << error;
+
+  ASSERT_TRUE(store.SetPairingOrigin(document, "https://custom.bridge.example", false, error))
+      << error;
+  EXPECT_EQ(document.pairingOrigin, "https://custom.bridge.example");
+  EXPECT_FALSE(store.SetPairingOrigin(document, "http://localhost:7515", false, error));
+  EXPECT_EQ(document.pairingOrigin, "https://custom.bridge.example");
+  EXPECT_EQ(FindProfile(document, PROFILE_A)->bridgeOrigin, "https://bridge.example");
+
+  ASSERT_TRUE(store.ResetPairingOrigin(document, error)) << error;
+  EXPECT_EQ(document.pairingOrigin, DEFAULT_PAIRING_ORIGIN);
+  EXPECT_EQ(FindProfile(document, PROFILE_A)->bridgeOrigin, "https://bridge.example");
+}

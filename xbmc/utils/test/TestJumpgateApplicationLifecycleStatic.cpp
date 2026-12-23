@@ -1215,3 +1215,49 @@ TEST(TestJumpgateApplicationLifecycleStatic, AndroidSubtitleCurlUsesOnlySafeCanc
   EXPECT_EQ(cancel.find("ClearSensitiveState("), std::string::npos);
   EXPECT_EQ(cancel.find("reset("), std::string::npos);
 }
+
+TEST(TestJumpgateApplicationLifecycleStatic,
+     CustomBridgeOriginManagerGuardsPlaybackAndEnforcesHttpsOnly)
+{
+  const std::string app = ReadKodiSource("platform/android/activity/XBMCApp.cpp");
+  ASSERT_FALSE(app.empty());
+
+  const std::string profileManager =
+      FunctionBody(app, "void CXBMCApp::ShowJumpgateProfileManager()");
+  const std::string bridgeManager =
+      FunctionBody(app, "void CXBMCApp::ShowJumpgateBridgeOriginManager()");
+  const std::string settingsDialog = FunctionBody(app, "void CXBMCApp::ShowSettingsDialog()");
+  ASSERT_FALSE(profileManager.empty());
+  ASSERT_FALSE(bridgeManager.empty());
+  ASSERT_FALSE(settingsDialog.empty());
+
+  EXPECT_NE(profileManager.find("Advanced: Bridge Server (Self-Hosted)"), std::string::npos);
+  EXPECT_NE(profileManager.find("ShowJumpgateBridgeOriginManager();"), std::string::npos);
+  EXPECT_NE(profileManager.find("Release Validation (Maintainers Only)"), std::string::npos);
+  EXPECT_NE(profileManager.find("ShowJumpgateReleaseValidationManager();"), std::string::npos);
+
+  EXPECT_NE(bridgeManager.find("CanMutateProfile()"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("JumpgatePairingStage::Issuing"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("JumpgatePairingStage::AwaitingActivation"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("JumpgatePairingStage::Applying"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("RedactBridgeForDisplay(currentOrigin)"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("NormalizeCustomBridgeOriginInput("), std::string::npos);
+  EXPECT_NE(bridgeManager.find("CGUIDialogOK::ShowAndGetInput("), std::string::npos);
+  EXPECT_NE(bridgeManager.find("ClearSensitiveString(input)"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("SetPairingOrigin(normalizedOrigin, false, error)"),
+            std::string::npos);
+  EXPECT_EQ(bridgeManager.find("SetPairingOrigin(normalizedOrigin, true"), std::string::npos);
+  EXPECT_NE(bridgeManager.find("ResetPairingOrigin(error)"), std::string::npos);
+  EXPECT_LT(bridgeManager.find("BeginJumpgateProfileAuthorityTransition(error)"),
+            bridgeManager.find("PrepareJumpgateProfileAuthorityTransition()"));
+  EXPECT_LT(bridgeManager.find("PrepareJumpgateProfileAuthorityTransition()"),
+            bridgeManager.find("SetPairingOrigin(normalizedOrigin, false, error)"));
+  EXPECT_LT(bridgeManager.find("SetPairingOrigin(normalizedOrigin, false, error)"),
+            bridgeManager.find("FinishJumpgateProfileAuthorityTransition(*transitionToken, changed)"));
+
+  EXPECT_NE(settingsDialog.find("OpenSubtitles (managed by active profile)"), std::string::npos);
+  EXPECT_NE(settingsDialog.find("Subtitles are managed by the active paired Jumpgate profile"),
+            std::string::npos);
+  EXPECT_NE(settingsDialog.find("OpenSubtitles is only used in unpaired external playback"),
+            std::string::npos);
+}

@@ -26,7 +26,6 @@ namespace KODI::JUMPGATE
 {
 namespace
 {
-constexpr const char* DEFAULT_PAIRING_ORIGIN = "https://jumpgate-bridge.fly.dev";
 constexpr size_t MAX_SETTINGS_JSON_BYTES = 64 * 1024;
 constexpr size_t MAX_CONFIG_BYTES = 64 * 1024;
 constexpr size_t MAX_CREDENTIAL_JSON_BYTES = 2 * 1024 * 1024;
@@ -1320,12 +1319,19 @@ bool CJumpgateProfileStore::SetPairingOrigin(ProfileDocument& document,
   std::string normalized;
   if (!ParseOrigin(origin, allowInsecureLoopback, normalized))
   {
-    error = "pairing origin must be HTTPS or an explicit HTTP loopback development origin";
+    error = allowInsecureLoopback
+                ? "pairing origin must be HTTPS or an explicit HTTP loopback development origin"
+                : "Bridge server must be an exact HTTPS origin with no path, query, or credentials";
     return false;
   }
   ProfileDocument candidate = document;
   candidate.pairingOrigin = std::move(normalized);
   return SaveCandidate(document, candidate, error);
+}
+
+bool CJumpgateProfileStore::ResetPairingOrigin(ProfileDocument& document, std::string& error)
+{
+  return SetPairingOrigin(document, DEFAULT_PAIRING_ORIGIN, false, error);
 }
 
 const StoredProfile* FindProfile(const ProfileDocument& document, const std::string& profileId)
@@ -1356,6 +1362,28 @@ bool NormalizePairingOrigin(const std::string& origin,
 {
   normalized.clear();
   return ParseOrigin(origin, allowInsecureLoopback, normalized);
+}
+
+bool NormalizeCustomBridgeOriginInput(const std::string& rawInput,
+                                      std::string& normalized,
+                                      std::string& error)
+{
+  normalized.clear();
+  error.clear();
+  std::string candidate = Trimmed(rawInput);
+  if (candidate.empty())
+  {
+    error = "Bridge server cannot be empty";
+    return false;
+  }
+  if (candidate.size() > 8 && candidate.back() == '/')
+    candidate.pop_back();
+  if (!ParseOrigin(candidate, false, normalized))
+  {
+    error = "Bridge server must be an exact HTTPS origin with no path, query, or credentials";
+    return false;
+  }
+  return true;
 }
 
 std::string RedactBridgeForDisplay(const std::string& origin)
