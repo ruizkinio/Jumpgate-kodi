@@ -546,7 +546,14 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       const auto appPlayer = m_app.GetComponent<CApplicationPlayer>();
       if (!m_app.CurrentFileItem().IsLiveTV() ||
           (!appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingAudio()))
-        CGUIDialogBusy::WaitOnEvent(m_app.m_playerEvent);
+      {
+#ifdef TARGET_ANDROID
+        // Jumpgate owns its startup overlay and watchdog. Keeping Kodi's synchronous busy wait
+        // here can prevent the main loop from acknowledging the bounded startup timeout.
+        if (rawPlaybackToken <= 0)
+#endif
+          CGUIDialogBusy::WaitOnEvent(m_app.m_playerEvent);
+      }
 
       return true;
     }
@@ -840,6 +847,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       param["player"]["speed"] = 0;
       param["player"]["playerid"] =
           static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
+      const int64_t rawPlaybackToken = message.GetParam1AsI64();
+      if (rawPlaybackToken > 0)
+        param["jumpgate"]["playbackToken"] = rawPlaybackToken;
       CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPause",
                                                          m_app.CurrentFileItemPtr(), param);
       return true;
@@ -851,6 +861,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       param["player"]["speed"] = 1;
       param["player"]["playerid"] =
           static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
+      const int64_t rawPlaybackToken = message.GetParam1AsI64();
+      if (rawPlaybackToken > 0)
+        param["jumpgate"]["playbackToken"] = rawPlaybackToken;
       CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnResume",
                                                          m_app.CurrentFileItemPtr(), param);
       return true;

@@ -215,10 +215,30 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   EXPECT_LT(upnpOpen.find("OnPlayBackStarted(callbackFile)"),
             upnpOpen.find("OnAVStarted(callbackFile)"));
   EXPECT_NE(callbacks.find("CApplicationPlayerCallback::OnPlayBackOpening"), std::string::npos);
+  EXPECT_EQ(callbacks.find("CurrentStartedToken()"), std::string::npos);
+  EXPECT_NE(callbacks.find("CApplicationPlayerCallback::OnPlayBackPausedWithItem"),
+            std::string::npos);
+  EXPECT_NE(callbacks.find("CApplicationPlayerCallback::OnPlayBackResumedWithItem"),
+            std::string::npos);
+  EXPECT_NE(videoPlayer.find("OnPlayBackPausedWithItem(m_item)"), std::string::npos);
+  EXPECT_NE(videoPlayer.find("OnPlayBackResumedWithItem(m_item)"), std::string::npos);
+  EXPECT_NE(upnpPlayer.find("OnPlayBackPausedWithItem(*callbackFile)"), std::string::npos);
+  EXPECT_NE(upnpPlayer.find("OnPlayBackResumedWithItem(*callbackFile)"), std::string::npos);
+  EXPECT_EQ(upnpPlayer.find("m_callback.OnPlayBackPaused();"), std::string::npos);
+  EXPECT_EQ(upnpPlayer.find("m_callback.OnPlayBackResumed();"), std::string::npos);
+  const std::string upnpSnapshot = FunctionBody(upnpPlayer, "CUPnPPlayer::GetCallbackFile() const");
+  const std::string upnpTake = FunctionBody(upnpPlayer, "CUPnPPlayer::TakeCallbackFile()");
+  ASSERT_FALSE(upnpSnapshot.empty());
+  ASSERT_FALSE(upnpTake.empty());
+  EXPECT_NE(upnpSnapshot.find("std::make_unique<CFileItem>(*m_callbackFileItem)"),
+            std::string::npos);
+  EXPECT_NE(upnpTake.find("std::move(m_callbackFileItem)"), std::string::npos);
   EXPECT_NE(started.find("message.GetParam1AsI64()"), std::string::npos);
+  EXPECT_NE(started.find("if (rawPlaybackToken <= 0)"), std::string::npos);
   EXPECT_NE(app.find("CommitPlaybackStarted(continuationGeneration, token)"), std::string::npos);
-  EXPECT_NE(app.find("OnPlayBackStarted(true);"), std::string::npos);
-  EXPECT_NE(app.find("authorityTransaction.CommitPlaybackResumed()"), std::string::npos);
+  EXPECT_NE(app.find("OnPlayBackStarted(true, PlaybackTokenFromAnnouncement(data))"),
+            std::string::npos);
+  EXPECT_NE(app.find("authorityTransaction.CommitPlaybackResumed(token)"), std::string::npos);
 }
 
 TEST(TestJumpgateApplicationLifecycleStatic, DeferredOpenFailureWiringPreservesExactAdmission)
@@ -278,6 +298,8 @@ TEST(TestJumpgateApplicationLifecycleStatic, DeferredOpenFailureWiringPreservesE
             std::string::npos);
   EXPECT_NE(failure.find("CancelPendingAdmissionByToken(token)"), std::string::npos);
   EXPECT_EQ(failure.find("CancelPendingAdmission(generation)"), std::string::npos);
+  EXPECT_NE(failure.find("authorityTransaction.GetActiveEvent()"), std::string::npos);
+  EXPECT_NE(failure.find("TerminalizePlaybackGeneration(canceled->generation)"), std::string::npos);
   EXPECT_NE(failure.find("m_playbackResultState.Finish(canceled->generation, false)"),
             std::string::npos);
   EXPECT_LT(openFile.find("callback.OnPlayBackOpening(item)"),
@@ -372,16 +394,15 @@ TEST(TestJumpgateApplicationLifecycleStatic, AndroidExternalResultOwnerSurvivesW
   EXPECT_NE(coordinator.find("claim(Terminal terminal)"), std::string::npos);
 }
 
-TEST(TestJumpgateApplicationLifecycleStatic,
-     AndroidLoadingPortalIsClaimBoundBoundedAndFrameReady)
+TEST(TestJumpgateApplicationLifecycleStatic, AndroidLoadingPortalIsClaimBoundBoundedAndFrameReady)
 {
-  const std::string main =
-      ReadKodiSource("../tools/android/packaging/xbmc/src/Main.java.in");
+  const std::string main = ReadKodiSource("../tools/android/packaging/xbmc/src/Main.java.in");
   const std::string app = ReadKodiSource("platform/android/activity/XBMCApp.cpp");
   ASSERT_FALSE(main.empty());
   ASSERT_FALSE(app.empty());
 
-  const std::string show = FunctionBody(main, "private void showLoadingOverlay(Intent sourceIntent)");
+  const std::string show =
+      FunctionBody(main, "private void showLoadingOverlay(Intent sourceIntent)");
   const std::string hide = FunctionBody(main, "public void hideLoadingOverlay()");
   const std::string admission =
       FunctionBody(main, "public synchronized boolean beginExternalPlayerMode(");
@@ -390,8 +411,7 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   const std::string allowed = FunctionBody(main, "private boolean isAllowedArtworkUrl(");
   const std::string download = FunctionBody(main, "private byte[] downloadOverlayArtwork(");
   const std::string decode = FunctionBody(main, "private Bitmap decodeOverlayArtwork(");
-  const std::string delayed =
-      FunctionBody(main, "public void updateLoadingOverlayStartupDelay(");
+  const std::string delayed = FunctionBody(main, "public void updateLoadingOverlayStartupDelay(");
   const std::string watchdog =
       FunctionBody(app, "void CXBMCApp::ProcessExternalPlaybackStartupWatchdog()");
   const std::string scheduleWake =
@@ -431,9 +451,10 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   EXPECT_NE(rejectionHide.find("hideLoadingOverlay();"), std::string::npos);
   EXPECT_NE(delayed.find("requestId.equals(mLoadingOverlayRequestId)"), std::string::npos);
   EXPECT_NE(watchdog.find("TryBeginLifecycleOperation()"), std::string::npos);
-  EXPECT_NE(watchdog.find("owner->generation != signal->binding.generation"),
-            std::string::npos);
+  EXPECT_NE(watchdog.find("owner->generation != signal->binding.generation"), std::string::npos);
   EXPECT_NE(watchdog.find("CancelPlaybackGeneration("), std::string::npos);
+  EXPECT_NE(watchdog.find("stopActivePlayback = started;"), std::string::npos);
+  EXPECT_EQ(watchdog.find("stopActivePlayback = activeToken != 0;"), std::string::npos);
   EXPECT_NE(watchdog.find("if (generationPreviouslyReady)"), std::string::npos);
   EXPECT_LT(watchdog.find("if (generationPreviouslyReady)"),
             watchdog.find("StopForReplacement(false)"));
@@ -441,13 +462,15 @@ TEST(TestJumpgateApplicationLifecycleStatic,
             watchdog.find("CancelPlaybackGeneration("));
   EXPECT_NE(watchdog.find("AcknowledgeTimeout(signal->binding)"), std::string::npos);
   EXPECT_EQ(Count(watchdog, "AcknowledgeTimeout(signal->binding)"), 3U);
-  EXPECT_EQ(Count(watchdog,
-                  "CancelExternalPlaybackStartupWake(signal->binding.playbackToken)"),
+  EXPECT_EQ(Count(watchdog, "CancelExternalPlaybackStartupWake(signal->binding.playbackToken)"),
             3U);
   EXPECT_NE(scheduleWake.find("CJumpgateThreadRegistry::Global()"), std::string::npos);
   EXPECT_NE(scheduleWake.find("JUMPGATE_PLAYBACK_STARTUP_SOFT_DELAY_MS"), std::string::npos);
+  EXPECT_NE(scheduleWake.find("JUMPGATE_PLAYBACK_STARTUP_ABSOLUTE_TIMEOUT_MS"), std::string::npos);
+  EXPECT_NE(scheduleWake.find("JUMPGATE_PLAYBACK_STARTUP_WAKE_DRAIN_MS"), std::string::npos);
   EXPECT_NE(scheduleWake.find("g_application.SignalPlayerEvent()"), std::string::npos);
-  EXPECT_NE(cancelWake.find("state->canceled = true"), std::string::npos);
+  EXPECT_NE(scheduleWake.find("state->Run("), std::string::npos);
+  EXPECT_NE(cancelWake.find("state->Cancel()"), std::string::npos);
   EXPECT_NE(application.find("void SignalPlayerEvent() { m_playerEvent.Set(); }"),
             std::string::npos);
   EXPECT_NE(main.find("mOverlayBackdropView.animate().alpha(0.50f)"), std::string::npos);
@@ -458,10 +481,10 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   EXPECT_EQ(hide.find("mOverlayLogoRequestId = 0"), std::string::npos);
   EXPECT_EQ(hide.find("mOverlayBackgroundRequestId = 0"), std::string::npos);
 
-  for (const char* contract : {"\"https\".equalsIgnoreCase(uri.getScheme())",
-                               "\"image.tmdb.org\".equalsIgnoreCase(uri.getHost())",
-                               "uri.getPort() == -1", "uri.getEncodedUserInfo() == null",
-                               "uri.getQuery() == null", "uri.getFragment() == null"})
+  for (const char* contract :
+       {"\"https\".equalsIgnoreCase(uri.getScheme())",
+        "\"image.tmdb.org\".equalsIgnoreCase(uri.getHost())", "uri.getPort() == -1",
+        "uri.getEncodedUserInfo() == null", "uri.getQuery() == null", "uri.getFragment() == null"})
     EXPECT_NE(allowed.find(contract), std::string::npos) << contract;
   EXPECT_NE(download.find("setInstanceFollowRedirects(false)"), std::string::npos);
   EXPECT_NE(download.find("OVERLAY_ARTWORK_MAX_ENCODED_BYTES"), std::string::npos);
@@ -548,6 +571,10 @@ TEST(TestJumpgateApplicationLifecycleStatic,
                                                  "struct CXBMCApp::QueuedExternalPlayback final");
   const std::string queuedResult =
       FunctionBody(app, "void CXBMCApp::ExecuteQueuedExternalPlayerResult(");
+  const std::string executeBack = FunctionBody(app, "bool CXBMCApp::ExecuteQueuedBackCommand(");
+  const std::string resolveBack = FunctionBody(app, "bool CXBMCApp::ResolveExternalPlaybackBack(");
+  const std::string convergeBack =
+      FunctionBody(app, "bool CXBMCApp::ConvergeExternalPlaybackBack(");
   ASSERT_FALSE(externalBack.empty());
   ASSERT_FALSE(kodiBack.empty());
   ASSERT_FALSE(backInvoked.empty());
@@ -555,8 +582,13 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   ASSERT_FALSE(moveAssignment.empty());
   ASSERT_FALSE(queuedBack.empty());
   ASSERT_FALSE(queuedResult.empty());
+  ASSERT_FALSE(executeBack.empty());
+  ASSERT_FALSE(resolveBack.empty());
+  ASSERT_FALSE(convergeBack.empty());
 
-  EXPECT_EQ(Count(app, "recordEarlyExternalPlayerBack"), 1u);
+  EXPECT_EQ(Count(app, "recordEarlyExternalPlayerBack"), 3u);
+  EXPECT_NE(externalBack.find("DispatchBackCommand(context, BackCommand::EXTERNAL_BACK)"),
+            std::string::npos);
   EXPECT_NE(externalBack.find("context.Execute("), std::string::npos);
   EXPECT_NE(externalBack.find("recordEarlyExternalPlayerBack"), std::string::npos);
   EXPECT_EQ(kodiBack.find("recordEarlyExternalPlayerBack"), std::string::npos);
@@ -573,6 +605,35 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   EXPECT_NE(queuedBack.find("context->Reject();"), std::string::npos);
   EXPECT_EQ(queuedBack.find("context->Cancel();"), std::string::npos);
   EXPECT_EQ(queuedResult.find("IsCurrentLifecycle(payload.lifecycleToken)"), std::string::npos);
+  EXPECT_LT(executeBack.rfind("RequestExternalBack(payload.playbackGeneration)"),
+            executeBack.rfind("recordEarlyExternalPlayerBack"));
+  EXPECT_NE(executeBack.find("ConvergeExternalPlaybackBack(payload.playbackGeneration)"),
+            std::string::npos);
+  EXPECT_NE(convergeBack.find("ResolveExternalPlaybackBack(*lifecycleOperation"),
+            std::string::npos);
+  EXPECT_NE(convergeBack.find("ExitExternalPlaybackForBack(activePlaybackToken"),
+            std::string::npos);
+  EXPECT_EQ(executeBack.find("GetActiveToken() != payload.playbackToken"), std::string::npos);
+  EXPECT_LT(executeBack.find("currentItem.GetProperty(\"jumpgate.playback_token\")"),
+            executeBack.find("m_externalPlaybackStopMarker.ConsumeIfMatches"));
+  EXPECT_LT(executeBack.find("playbackToken != payload.playbackToken"),
+            executeBack.find("m_externalPlaybackStopMarker.ConsumeIfMatches"));
+  EXPECT_LT(executeBack.find("if (osdVisible)"),
+            executeBack.rfind("RequestExternalBack(payload.playbackGeneration)"));
+  EXPECT_LT(executeBack.find("if (osdVisible)"),
+            executeBack.rfind("recordEarlyExternalPlayerBack"));
+  EXPECT_NE(resolveBack.find("m_playbackStartupWatchdog.Cancel(event.token)"), std::string::npos);
+  EXPECT_NE(resolveBack.find("CancelExternalPlaybackStartupWake(event.token)"), std::string::npos);
+  EXPECT_NE(resolveBack.find("authorityTransaction.ResolveBack(generation)"), std::string::npos);
+  EXPECT_NE(resolveBack.find("SelectJumpgatePlaybackCancellation("), std::string::npos);
+  EXPECT_NE(resolveBack.find("lateStopOwner = *selection->dispatched"), std::string::npos);
+  EXPECT_NE(resolveBack.find("resolution.active->generation != generation"), std::string::npos);
+  EXPECT_NE(resolveBack.find("queuedMediaPayload->Cancel()"), std::string::npos);
+  EXPECT_NE(resolveBack.find("m_externalPlaybackStopMarker.Set"), std::string::npos);
+  EXPECT_NE(resolveBack.find("m_externalPlaybackStopMarker.ConsumeIfMatches"), std::string::npos);
+  EXPECT_NE(resolveBack.find("TerminalizePlaybackGeneration(generation)"), std::string::npos);
+  EXPECT_NE(app.find("IsExternalBackRequested(payload.admissionGeneration)"), std::string::npos);
+  EXPECT_NE(app.find("IsExternalBackRequested(externalStart->generation)"), std::string::npos);
 }
 
 TEST(TestJumpgateApplicationLifecycleStatic, AndroidDestroyQuiescesBeforeTheFinalServiceDrain)
@@ -701,7 +762,20 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   const std::string onPause = FunctionBody(app, "void CXBMCApp::onPause()");
   const std::string playbackStarted = FunctionBody(app, "void CXBMCApp::OnPlayBackStarted(");
   const std::string playbackReady = FunctionBody(app, "void CXBMCApp::OnPlayBackAVStarted(");
-  const std::string playbackPaused = FunctionBody(app, "void CXBMCApp::OnPlayBackPaused()");
+  const std::string playbackPaused = FunctionBody(app, "void CXBMCApp::OnPlayBackPaused(");
+  const std::string traktStarted = FunctionBody(source, "void TraktScrobbler::OnPlaybackStarted(");
+  const std::string traktPaused = FunctionBody(source, "void TraktScrobbler::OnPlaybackPaused(");
+  const std::string setGeneration =
+      FunctionBody(source, "void TraktScrobbler::SetPlaybackGeneration(");
+  const std::string continuation = FunctionBody(
+      setGeneration,
+      "else if (advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::Continuation)");
+  const std::string cancelGeneration =
+      FunctionBody(source, "void TraktScrobbler::CancelPlaybackGeneration(");
+  const std::string terminalizeGeneration =
+      FunctionBody(source, "void TraktScrobbler::TerminalizePlaybackGeneration(");
+  const std::string cancelGenerationInternal =
+      FunctionBody(source, "void TraktScrobbler::CancelPlaybackGenerationInternal(");
   const std::string processSlow = FunctionBody(app, "void CXBMCApp::ProcessSlow()");
   const std::string release =
       FunctionBody(app, "bool CXBMCApp::ReleasePlaybackSourceClaim(bool completed)");
@@ -710,16 +784,45 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   ASSERT_FALSE(playbackStarted.empty());
   ASSERT_FALSE(playbackReady.empty());
   ASSERT_FALSE(playbackPaused.empty());
+  ASSERT_FALSE(traktStarted.empty());
+  ASSERT_FALSE(traktPaused.empty());
+  ASSERT_FALSE(setGeneration.empty());
+  ASSERT_FALSE(continuation.empty());
+  ASSERT_FALSE(cancelGeneration.empty());
+  ASSERT_FALSE(terminalizeGeneration.empty());
+  ASSERT_FALSE(cancelGenerationInternal.empty());
   ASSERT_FALSE(processSlow.empty());
   ASSERT_FALSE(release.empty());
 
   EXPECT_NE(onResume.find("SetBackgrounded(false)"), std::string::npos);
   EXPECT_NE(onPause.find("SetBackgrounded(true)"), std::string::npos);
-  EXPECT_NE(playbackStarted.find("OnPlaybackStarted(true)"), std::string::npos);
-  EXPECT_EQ(playbackStarted.find("OnPlaybackStarted(false)"), std::string::npos);
-  EXPECT_NE(playbackReady.find("OnPlaybackStarted(false)"), std::string::npos);
+  EXPECT_NE(playbackStarted.find("OnPlaybackStarted(true, token)"), std::string::npos);
+  EXPECT_NE(playbackStarted.find("m_externalPlaybackReadiness.IsReady(token)"), std::string::npos);
+  EXPECT_NE(playbackStarted.find("CommitPlaybackResumed(token)"), std::string::npos);
+  EXPECT_EQ(playbackStarted.find("OnPlaybackStarted(false, token)"), std::string::npos);
+  EXPECT_NE(playbackReady.find("OnPlaybackStarted(false, token)"), std::string::npos);
   EXPECT_NE(playbackReady.find("TryBeginLifecycleOperation()"), std::string::npos);
-  EXPECT_NE(playbackPaused.find("OnPlaybackPaused()"), std::string::npos);
+  EXPECT_NE(playbackPaused.find("OnPlaybackPaused(token)"), std::string::npos);
+  EXPECT_NE(playbackPaused.find("m_externalPlaybackReadiness.IsReady(token)"), std::string::npos);
+  EXPECT_NE(playbackPaused.find("GetActiveToken() == token"), std::string::npos);
+  EXPECT_NE(traktStarted.find("attemptToken != m_playbackAttemptToken"), std::string::npos);
+  EXPECT_NE(traktPaused.find("attemptToken != m_playbackAttemptToken"), std::string::npos);
+  EXPECT_LT(setGeneration.find("dispatcherLock(m_dispatcherMutex)"),
+            setGeneration.rfind("std::unique_lock lock(m_critSection)"));
+  EXPECT_EQ(Count(setGeneration, "m_watchedTime.Reset()"), 1U);
+  EXPECT_EQ(continuation.find("m_watchedTime.Reset()"), std::string::npos);
+  EXPECT_EQ(continuation.find("m_sourceClaimResolved = false"), std::string::npos);
+  EXPECT_EQ(continuation.find("m_sourceClaimAuthorized = false"), std::string::npos);
+  EXPECT_NE(continuation.find("m_watchedTime.SetPlaying(false)"), std::string::npos);
+  EXPECT_NE(cancelGeneration.find("CancelPlaybackGenerationInternal(generation, attemptToken)"),
+            std::string::npos);
+  EXPECT_NE(terminalizeGeneration.find("CancelPlaybackGenerationInternal(generation, 0)"),
+            std::string::npos);
+  EXPECT_LT(cancelGenerationInternal.find("dispatcherLock(m_dispatcherMutex)"),
+            cancelGenerationInternal.find("SelectJumpgatePublishedAttemptToken("));
+  EXPECT_EQ(cancelGenerationInternal.find("StopForReplacement("), std::string::npos);
+  EXPECT_NE(playbackStarted.find("SetPlaybackGeneration(externalStart->generation"),
+            std::string::npos);
   EXPECT_NE(processSlow.find("m_traktScrobbler->ProcessSlow()"), std::string::npos);
 
   const std::size_t terminal = release.find("StopForReplacement(completed)");
@@ -942,6 +1045,7 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   const std::string onContent = FunctionBody(app, "void CXBMCApp::OnContentIdentified()");
   const std::string intent = FunctionBody(app, "void CXBMCApp::onNewIntent(");
   const std::string playbackStarted = FunctionBody(app, "void CXBMCApp::OnPlayBackStarted(");
+  const std::string playbackReady = FunctionBody(app, "void CXBMCApp::OnPlayBackAVStarted(");
   ASSERT_FALSE(setClaim.empty());
   ASSERT_FALSE(identify.empty());
   ASSERT_FALSE(processClaim.empty());
@@ -949,6 +1053,7 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   ASSERT_FALSE(onContent.empty());
   ASSERT_FALSE(intent.empty());
   ASSERT_FALSE(playbackStarted.empty());
+  ASSERT_FALSE(playbackReady.empty());
 
   EXPECT_NE(setClaim.find("informationalTraktAuthority ="), std::string::npos);
   EXPECT_NE(setClaim.find("m_dispatcher->BindClaim("), std::string::npos);
@@ -966,9 +1071,9 @@ TEST(TestJumpgateApplicationLifecycleStatic,
             std::string::npos);
   EXPECT_NE(processClaim.find("const std::string logoUrl = context->display.logo.value_or"),
             std::string::npos);
-  EXPECT_NE(processClaim.find(
-                "const std::string backgroundUrl = context->display.background.value_or"),
-            std::string::npos);
+  EXPECT_NE(
+      processClaim.find("const std::string backgroundUrl = context->display.background.value_or"),
+      std::string::npos);
   EXPECT_NE(setClaim.find("m_title = title"), std::string::npos);
   EXPECT_NE(setClaim.find("m_logoUrl = logoUrl"), std::string::npos);
   EXPECT_NE(setClaim.find("m_backgroundUrl = backgroundUrl"), std::string::npos);
@@ -997,7 +1102,7 @@ TEST(TestJumpgateApplicationLifecycleStatic,
   EXPECT_NE(loadPaired.find("positionMs == 0"), std::string::npos);
   EXPECT_NE(loadPaired.find("IsJumpgateResumeCorrectionWithinWindow"), std::string::npos);
   EXPECT_EQ(loadPaired.find("appPlayer->GetTime()"), std::string::npos);
-  EXPECT_NE(playbackStarted.find("m_externalPlaybackStartedAtSteadyMs.store"), std::string::npos);
+  EXPECT_NE(playbackReady.find("m_externalPlaybackStartedAtSteadyMs.store"), std::string::npos);
 
   const std::string failedClaim =
       FunctionBody(processClaim, "if (!completion->result.IsClaimed())");

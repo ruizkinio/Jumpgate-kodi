@@ -31,7 +31,9 @@ public:
   void OnPlayBackStarted(const CFileItem& file) override;
   void OnPlayerCloseFile(const CFileItem& file, const CBookmark& bookmark) override;
   void OnPlayBackPaused() override;
+  void OnPlayBackPausedWithItem(const CFileItem& file) override;
   void OnPlayBackResumed() override;
+  void OnPlayBackResumedWithItem(const CFileItem& file) override;
   void OnPlayBackStopped() override;
   void OnPlayBackStoppedWithItem(const CFileItem& file) override;
   void OnPlayBackError() override;
@@ -54,6 +56,8 @@ private:
   std::optional<KODI::JUMPGATE::JumpgatePlaybackTerminal> CreatePlaybackTerminal(
       bool completed, const CFileItem* file);
   static void SendPlaybackTerminal(const KODI::JUMPGATE::JumpgatePlaybackTerminal& terminal);
+  static void SendPlaybackPaused(uint64_t token);
+  static void SendPlaybackResumed(uint64_t token);
   void SendPlaybackError(const CFileItem* file);
 
   KODI::JUMPGATE::CJumpgatePlaybackAttemptState m_playbackAttempts;

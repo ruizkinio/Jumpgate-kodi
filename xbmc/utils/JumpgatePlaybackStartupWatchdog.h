@@ -8,7 +8,10 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,6 +23,7 @@ constexpr std::int64_t JUMPGATE_PLAYBACK_STARTUP_SOFT_DELAY_MS = 12000;
 constexpr std::int64_t JUMPGATE_PLAYBACK_STARTUP_WAKE_INTERVAL_MS = 1000;
 constexpr std::int64_t JUMPGATE_PLAYBACK_STARTUP_INACTIVITY_TIMEOUT_MS = 45000;
 constexpr std::int64_t JUMPGATE_PLAYBACK_STARTUP_ABSOLUTE_TIMEOUT_MS = 90000;
+constexpr std::int64_t JUMPGATE_PLAYBACK_STARTUP_WAKE_DRAIN_MS = 5000;
 
 enum class JumpgatePlaybackStartupStage : std::uint8_t
 {
@@ -55,6 +59,46 @@ struct JumpgatePlaybackStartupThresholds final
   std::int64_t softDelayMs{JUMPGATE_PLAYBACK_STARTUP_SOFT_DELAY_MS};
   std::int64_t inactivityTimeoutMs{JUMPGATE_PLAYBACK_STARTUP_INACTIVITY_TIMEOUT_MS};
   std::int64_t absoluteTimeoutMs{JUMPGATE_PLAYBACK_STARTUP_ABSOLUTE_TIMEOUT_MS};
+};
+
+class CJumpgatePlaybackReadinessState final
+{
+public:
+  bool Begin(std::uint64_t playbackToken);
+  bool Pause(std::uint64_t playbackToken);
+  bool Resume(std::uint64_t playbackToken);
+  std::optional<bool> MarkReady(std::uint64_t playbackToken);
+  bool IsReady(std::uint64_t playbackToken) const;
+  void Terminal(std::uint64_t playbackToken);
+  void Reset();
+
+private:
+  mutable std::mutex m_mutex;
+  std::uint64_t m_playbackToken{0};
+  bool m_ready{false};
+  bool m_paused{false};
+};
+
+class CJumpgatePlaybackStartupWake final
+{
+public:
+  explicit CJumpgatePlaybackStartupWake(std::uint64_t playbackToken);
+
+  std::uint64_t PlaybackToken() const noexcept { return m_playbackToken; }
+  void Run(std::chrono::milliseconds initialDelay,
+           std::chrono::milliseconds interval,
+           std::chrono::milliseconds maximumDuration,
+           const std::function<void()>& publish);
+  void Cancel();
+  bool WaitUntilFinished(std::chrono::milliseconds timeout);
+
+private:
+  const std::uint64_t m_playbackToken;
+  std::mutex m_mutex;
+  std::condition_variable m_condition;
+  bool m_started{false};
+  bool m_canceled{false};
+  bool m_finished{false};
 };
 
 class CJumpgatePlaybackStartupWatchdog final

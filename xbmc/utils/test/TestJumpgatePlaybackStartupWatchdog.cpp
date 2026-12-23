@@ -8,6 +8,12 @@
 
 #include "utils/JumpgatePlaybackStartupWatchdog.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include <gtest/gtest.h>
 
 using namespace KODI::JUMPGATE;
@@ -21,6 +27,172 @@ JumpgatePlaybackStartupBinding Binding(std::uint64_t generation, std::uint64_t t
 
 constexpr JumpgatePlaybackStartupThresholds TEST_THRESHOLDS{10, 30, 60};
 } // namespace
+
+TEST(TestJumpgatePlaybackReadinessState, PreReadyPauseIsAppliedWhenPlaybackBecomesReady)
+{
+  CJumpgatePlaybackReadinessState readiness;
+  ASSERT_TRUE(readiness.Begin(77));
+  EXPECT_TRUE(readiness.Pause(77));
+  EXPECT_FALSE(readiness.IsReady(77));
+
+  const auto paused = readiness.MarkReady(77);
+  ASSERT_TRUE(paused);
+  EXPECT_TRUE(*paused);
+  EXPECT_TRUE(readiness.IsReady(77));
+}
+
+TEST(TestJumpgatePlaybackReadinessState, ExactPreReadyResumeClearsPause)
+{
+  CJumpgatePlaybackReadinessState readiness;
+  ASSERT_TRUE(readiness.Begin(88));
+  ASSERT_TRUE(readiness.Pause(88));
+  EXPECT_FALSE(readiness.Resume(87));
+  EXPECT_TRUE(readiness.Resume(88));
+
+  const auto paused = readiness.MarkReady(88);
+  ASSERT_TRUE(paused);
+  EXPECT_FALSE(*paused);
+  readiness.Terminal(87);
+  EXPECT_TRUE(readiness.IsReady(88));
+  readiness.Terminal(88);
+  EXPECT_FALSE(readiness.IsReady(88));
+}
+
+TEST(TestJumpgatePlaybackReadinessState, ReplacementRejectsStalePauseAndTerminal)
+{
+  CJumpgatePlaybackReadinessState readiness;
+  ASSERT_TRUE(readiness.Begin(90));
+  ASSERT_TRUE(readiness.Pause(90));
+  ASSERT_TRUE(readiness.Begin(91));
+
+  EXPECT_FALSE(readiness.Pause(90));
+  EXPECT_TRUE(readiness.Pause(91));
+  EXPECT_FALSE(readiness.Pause(91));
+  readiness.Terminal(90);
+  const auto paused = readiness.MarkReady(91);
+  ASSERT_TRUE(paused);
+  EXPECT_TRUE(*paused);
+  EXPECT_TRUE(readiness.Resume(91));
+  EXPECT_FALSE(readiness.Resume(91));
+}
+
+TEST(TestJumpgatePlaybackStartupWake, PublishesUntilCancellationAndThenStops)
+{
+  using namespace std::chrono_literals;
+
+  CJumpgatePlaybackStartupWake wake{88};
+  std::atomic<unsigned int> publications{0};
+  std::mutex publicationMutex;
+  std::condition_variable publicationCondition;
+  std::thread worker(
+      [&]
+      {
+        wake.Run(0ms, 1ms, 1s,
+                 [&]
+                 {
+                   publications.fetch_add(1, std::memory_order_relaxed);
+                   publicationCondition.notify_all();
+                 });
+      });
+
+  {
+    std::unique_lock lock(publicationMutex);
+    EXPECT_TRUE(publicationCondition.wait_for(
+        lock, 1s, [&] { return publications.load(std::memory_order_relaxed) >= 4; }));
+  }
+  wake.Cancel();
+  worker.join();
+
+  const unsigned int stoppedAt = publications.load(std::memory_order_relaxed);
+  std::this_thread::sleep_for(5ms);
+  EXPECT_GE(stoppedAt, 4U);
+  EXPECT_EQ(publications.load(std::memory_order_relaxed), stoppedAt);
+  EXPECT_TRUE(wake.WaitUntilFinished(0ms));
+}
+
+TEST(TestJumpgatePlaybackStartupWake, CancellationWaitsForInFlightPublication)
+{
+  using namespace std::chrono_literals;
+
+  CJumpgatePlaybackStartupWake wake{99};
+  std::mutex publicationMutex;
+  std::condition_variable publicationCondition;
+  bool enteredPublication = false;
+  bool releasePublication = false;
+  std::atomic<bool> cancelReturned{false};
+  std::thread worker(
+      [&]
+      {
+        wake.Run(0ms, 1ms, 1s,
+                 [&]
+                 {
+                   std::unique_lock lock(publicationMutex);
+                   enteredPublication = true;
+                   publicationCondition.notify_all();
+                   publicationCondition.wait(lock, [&] { return releasePublication; });
+                 });
+      });
+
+  bool publicationObserved = false;
+  {
+    std::unique_lock lock(publicationMutex);
+    publicationObserved =
+        publicationCondition.wait_for(lock, 1s, [&] { return enteredPublication; });
+  }
+  if (!publicationObserved)
+  {
+    wake.Cancel();
+    worker.join();
+    FAIL() << "startup wake did not publish";
+    return;
+  }
+
+  std::thread canceller(
+      [&]
+      {
+        wake.Cancel();
+        cancelReturned.store(true, std::memory_order_release);
+      });
+  std::this_thread::sleep_for(20ms);
+  EXPECT_FALSE(cancelReturned.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard lock(publicationMutex);
+    releasePublication = true;
+  }
+  publicationCondition.notify_all();
+  canceller.join();
+  worker.join();
+  EXPECT_TRUE(cancelReturned.load(std::memory_order_acquire));
+  EXPECT_TRUE(wake.WaitUntilFinished(0ms));
+}
+
+TEST(TestJumpgatePlaybackStartupWake, RejectsInvalidRunParameters)
+{
+  using namespace std::chrono_literals;
+
+  CJumpgatePlaybackStartupWake wake{0};
+  unsigned int publications = 0;
+  wake.Run(0ms, 1ms, 1s, [&] { ++publications; });
+  EXPECT_EQ(publications, 0U);
+  EXPECT_TRUE(wake.WaitUntilFinished(0ms));
+}
+
+TEST(TestJumpgatePlaybackStartupWake, PublishesAtDeadlineThenFinishesWithoutCancellation)
+{
+  using namespace std::chrono_literals;
+
+  CJumpgatePlaybackStartupWake wake{101};
+  std::atomic<unsigned int> publications{0};
+  const auto started = std::chrono::steady_clock::now();
+  wake.Run(50ms, 50ms, 5ms, [&] { publications.fetch_add(1, std::memory_order_relaxed); });
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  EXPECT_EQ(publications.load(std::memory_order_relaxed), 1U);
+  EXPECT_GE(elapsed, 5ms);
+  EXPECT_LT(elapsed, 1s);
+  EXPECT_TRUE(wake.WaitUntilFinished(0ms));
+}
 
 TEST(TestJumpgatePlaybackStartupWatchdog, EmitsSoftDelayOnceThenRetainsTimeoutUntilAcknowledged)
 {
@@ -49,8 +221,11 @@ TEST(TestJumpgatePlaybackStartupWatchdog, ProgressExtendsInactivityButNotAbsolut
   CJumpgatePlaybackStartupWatchdog watchdog{TEST_THRESHOLDS};
   ASSERT_TRUE(watchdog.Begin(Binding(2, 22), 100));
   ASSERT_TRUE(watchdog.Advance(22, JumpgatePlaybackStartupStage::Dispatched, 125));
-  EXPECT_FALSE(watchdog.Poll(154));
-  ASSERT_TRUE(watchdog.Advance(22, JumpgatePlaybackStartupStage::CoreOpened, 155));
+  const auto delayed = watchdog.Poll(154);
+  ASSERT_TRUE(delayed);
+  EXPECT_EQ(delayed->type, JumpgatePlaybackStartupSignalType::Delayed);
+  EXPECT_EQ(delayed->stage, JumpgatePlaybackStartupStage::Dispatched);
+  ASSERT_TRUE(watchdog.Advance(22, JumpgatePlaybackStartupStage::CoreOpened, 154));
   EXPECT_FALSE(watchdog.Poll(159));
 
   const auto timeout = watchdog.Poll(160);

@@ -99,9 +99,9 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
-#include <string_view>
 #include <stdlib.h>
 #include <string.h>
+#include <string_view>
 #include <thread>
 #include <time.h>
 
@@ -196,6 +196,16 @@ int ParsePositiveHeaderInt(const std::string& value)
   return result.ec == std::errc{} && result.ptr == value.data() + value.size() && parsed > 0
              ? parsed
              : 0;
+}
+
+uint64_t PlaybackTokenFromAnnouncement(const CVariant& data)
+{
+  const CVariant& token = data["jumpgate"]["playbackToken"];
+  if (token.isUnsignedInteger())
+    return token.asUnsignedInteger();
+  if (token.isSignedInteger() && token.asInteger() > 0)
+    return static_cast<uint64_t>(token.asInteger());
+  return 0;
 }
 
 class CJumpgateCurlDeadline final
@@ -576,15 +586,6 @@ struct CXBMCApp::QueuedExternalPlayerResult final : KODI::MESSAGING::IApplicatio
   bool wasStandalone{false};
 };
 
-struct CXBMCApp::ExternalPlaybackStartupWake final
-{
-  std::mutex mutex;
-  std::condition_variable condition;
-  uint64_t playbackToken{0};
-  bool canceled{false};
-  bool finished{false};
-};
-
 CXBMCApp::CXBMCApp(ANativeActivity* nativeActivity, IInputHandler& inputHandler)
   : CJNIMainActivity(nativeActivity),
     CJNIBroadcastReceiver(CJNIContext::getPackageName() + ".XBMCBroadcastReceiver"),
@@ -648,19 +649,11 @@ void CXBMCApp::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
   else if (flag & Player)
   {
     if (message == "OnPlay")
-    {
-      uint64_t token = 0;
-      const CVariant& tokenValue = data["jumpgate"]["playbackToken"];
-      if (tokenValue.isUnsignedInteger())
-        token = tokenValue.asUnsignedInteger();
-      else if (tokenValue.isSignedInteger() && tokenValue.asInteger() > 0)
-        token = static_cast<uint64_t>(tokenValue.asInteger());
-      OnPlayBackStarted(false, token);
-    }
+      OnPlayBackStarted(false, PlaybackTokenFromAnnouncement(data));
     else if (message == "OnResume")
-      OnPlayBackStarted(true);
+      OnPlayBackStarted(true, PlaybackTokenFromAnnouncement(data));
     else if (message == "OnPause")
-      OnPlayBackPaused();
+      OnPlayBackPaused(PlaybackTokenFromAnnouncement(data));
     else if (message == "OnStop")
       OnPlayBackStopped(data["end"].asBoolean(false));
     else if (message == "OnSeek")
@@ -675,15 +668,9 @@ void CXBMCApp::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
     }
     else if (message == "OnAVStart")
     {
-      uint64_t token = 0;
-      const CVariant& tokenValue = data["jumpgate"]["playbackToken"];
-      if (tokenValue.isUnsignedInteger())
-        token = tokenValue.asUnsignedInteger();
-      else if (tokenValue.isSignedInteger() && tokenValue.asInteger() > 0)
-        token = static_cast<uint64_t>(tokenValue.asInteger());
       m_mediaSessionUpdated = false;
       UpdateSessionState();
-      OnPlayBackAVStarted(token);
+      OnPlayBackAVStarted(PlaybackTokenFromAnnouncement(data));
     }
   }
   else if (flag & Info)
@@ -1474,6 +1461,26 @@ void CXBMCApp::OnPlayBackStarted(bool resumed, uint64_t token)
   CLog::Log(LOGDEBUG, "{}", __PRETTY_FUNCTION__);
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+  bool readyResume = false;
+  if (resumed)
+  {
+    const bool external = m_externalPlayerMode.load(std::memory_order_relaxed);
+    if (external)
+    {
+      auto authorityTransaction = m_playbackAuthority.BeginTransaction();
+      const auto resumedEvent = authorityTransaction.CommitPlaybackResumed(token);
+      if (!resumedEvent)
+      {
+        CLog::Log(LOGDEBUG, "CXBMCApp: Ignoring resume without the active playback token");
+        return;
+      }
+      const bool resumedTransition = m_externalPlaybackReadiness.Resume(token);
+      readyResume = resumedTransition && resumedEvent->token == token &&
+                    m_externalPlaybackReadiness.IsReady(token) &&
+                    m_externalPlaybackStartedGeneration.load(std::memory_order_relaxed) ==
+                        resumedEvent->generation;
+    }
+  }
 
   m_playback_state = PLAYBACK_STATE_PLAYING;
   if (appPlayer->HasVideo())
@@ -1505,18 +1512,9 @@ void CXBMCApp::OnPlayBackStarted(bool resumed, uint64_t token)
     CLog::Log(LOGINFO, "CXBMCApp: Playback started — overlay will hide when frames render");
   }
   uint64_t subtitleGeneration = 0;
+  std::optional<KODI::JUMPGATE::CJumpgatePlaybackAuthority::Event> externalStart;
   bool playbackAuthorityAccepted = true;
-  if (resumed)
-  {
-    auto authorityTransaction = m_playbackAuthority.BeginTransaction();
-    const auto resumedEvent = authorityTransaction.CommitPlaybackResumed();
-    if (!resumedEvent)
-    {
-      playbackAuthorityAccepted = false;
-      CLog::Log(LOGDEBUG, "CXBMCApp: Ignoring resume without an active playback token");
-    }
-  }
-  else
+  if (!resumed)
   {
     auto authorityTransaction = m_playbackAuthority.BeginTransaction();
     const uint64_t continuationGeneration = m_externalPlayerMode.load(std::memory_order_relaxed)
@@ -1536,25 +1534,23 @@ void CXBMCApp::OnPlayBackStarted(bool resumed, uint64_t token)
     else if (m_externalPlayerMode.load(std::memory_order_relaxed))
     {
       subtitleGeneration = started->generation;
+      externalStart = *started;
+      m_externalPlaybackReadiness.Begin(started->token);
     }
   }
   if (playbackAuthorityAccepted && !resumed && token != 0)
     m_playbackStartupWatchdog.Advance(
         token, KODI::JUMPGATE::JumpgatePlaybackStartupStage::CoreOpened, SteadyClockNowMs());
+  if (externalStart && m_traktScrobbler)
+    m_traktScrobbler->SetPlaybackGeneration(externalStart->generation, externalStart->token);
   bool stopCanceledDispatch = false;
   if (token != 0)
   {
     std::lock_guard lock(m_externalPlaybackQueueMutex);
     if (m_externalPlaybackDispatchToken == token)
     {
-      stopCanceledDispatch =
-          m_pendingExternalPlaybackStopGeneration == m_externalPlaybackDispatchGeneration &&
-          m_pendingExternalPlaybackStopToken == token;
-      if (stopCanceledDispatch)
-      {
-        m_pendingExternalPlaybackStopGeneration = 0;
-        m_pendingExternalPlaybackStopToken = 0;
-      }
+      stopCanceledDispatch = m_externalPlaybackStopMarker.ConsumeIfMatches(
+          m_externalPlaybackDispatchGeneration, token);
       m_externalPlaybackDispatchGeneration = 0;
       m_externalPlaybackDispatchToken = 0;
       m_externalPlaybackDispatchRequestId.clear();
@@ -1568,10 +1564,14 @@ void CXBMCApp::OnPlayBackStarted(bool resumed, uint64_t token)
   }
   if (subtitleGeneration != 0 && m_jumpgateSubtitleController)
     m_jumpgateSubtitleController->MarkPlaybackReady(subtitleGeneration);
-  if (playbackAuthorityAccepted && resumed &&
-      m_externalPlayerMode.load(std::memory_order_relaxed) && m_traktScrobbler)
+  if (externalStart && m_playbackResultState.IsExternalBackRequested(externalStart->generation))
   {
-    m_traktScrobbler->OnPlaybackStarted(true);
+    ConvergeExternalPlaybackBack(externalStart->generation);
+  }
+  if (resumed && readyResume && m_externalPlayerMode.load(std::memory_order_relaxed) &&
+      m_traktScrobbler)
+  {
+    m_traktScrobbler->OnPlaybackStarted(true, token);
   }
 }
 
@@ -1592,6 +1592,9 @@ void CXBMCApp::OnPlayBackAVStarted(uint64_t token)
     return;
   }
 
+  const auto pausedAtReadiness = m_externalPlaybackReadiness.MarkReady(token);
+  if (!pausedAtReadiness)
+    return;
   m_externalPlaybackStartedGeneration.store(binding->generation, std::memory_order_relaxed);
   m_externalPlaybackStartedAtSteadyMs.store(SteadyClockNowMs(), std::memory_order_relaxed);
   if (!m_overlayHidden)
@@ -1600,13 +1603,30 @@ void CXBMCApp::OnPlayBackAVStarted(uint64_t token)
     m_overlayHidden = true;
   }
   if (m_traktScrobbler)
-    m_traktScrobbler->OnPlaybackStarted(false);
+  {
+    m_traktScrobbler->OnPlaybackStarted(false, token);
+    if (*pausedAtReadiness)
+    {
+      auto authorityTransaction = m_playbackAuthority.BeginTransaction();
+      if (authorityTransaction.GetActiveToken() == token)
+        m_traktScrobbler->OnPlaybackPaused(token);
+    }
+  }
   CLog::Log(LOGINFO, "CXBMCApp: External playback reached synchronized A/V readiness");
 }
 
-void CXBMCApp::OnPlayBackPaused()
+void CXBMCApp::OnPlayBackPaused(uint64_t token)
 {
   CLog::Log(LOGDEBUG, "{}", __PRETTY_FUNCTION__);
+  const bool external = m_externalPlayerMode.load(std::memory_order_relaxed);
+  if (external)
+  {
+    auto authorityTransaction = m_playbackAuthority.BeginTransaction();
+    if (token == 0 || authorityTransaction.GetActiveToken() != token)
+      return;
+    if (!m_externalPlaybackReadiness.Pause(token))
+      return;
+  }
 
   m_playback_state &= ~PLAYBACK_STATE_PLAYING;
   m_mediaSessionUpdated = false;
@@ -1614,8 +1634,16 @@ void CXBMCApp::OnPlayBackPaused()
 
   RequestVisibleBehind(false);
   ReleaseAudioFocus();
-  if (m_externalPlayerMode.load(std::memory_order_relaxed) && m_traktScrobbler)
-    m_traktScrobbler->OnPlaybackPaused();
+  if (external && token != 0 && m_externalPlaybackReadiness.IsReady(token) && m_traktScrobbler)
+  {
+    bool current = false;
+    {
+      auto authorityTransaction = m_playbackAuthority.BeginTransaction();
+      current = authorityTransaction.GetActiveToken() == token;
+    }
+    if (current)
+      m_traktScrobbler->OnPlaybackPaused(token);
+  }
 }
 
 void CXBMCApp::OnPlayBackStopped(bool completed)
@@ -1658,6 +1686,7 @@ void CXBMCApp::CommitExternalPlaybackTerminal(bool completed, uint64_t token, bo
   }
   if (!terminal || terminal->generation == 0)
     return;
+  m_externalPlaybackReadiness.Terminal(terminal->token);
   m_playbackStartupWatchdog.Cancel(terminal->token);
   CancelExternalPlaybackStartupWake(terminal->token);
   if (m_jumpgateSubtitleController)
@@ -1717,10 +1746,11 @@ void CXBMCApp::DeliverPendingExternalPlayerResult()
   QueuePendingExternalPlayerResult();
 }
 
-void CXBMCApp::ExitExternalPlaybackForBack(uint64_t playbackToken)
+void CXBMCApp::ExitExternalPlaybackForBack(
+    uint64_t playbackToken,
+    KODI::JUMPGATE::CJumpgatePlaybackResultState::LifecycleOperation& lifecycleOperation)
 {
   CommitExternalPlaybackTerminal(false, playbackToken, true);
-  auto lifecycleOperation = m_playbackResultState.BeginLifecycleOperation();
   DeliverPendingExternalPlayerResult(lifecycleOperation, true);
 }
 
@@ -1782,7 +1812,6 @@ bool CXBMCApp::ExitExternalPlayerMode(
 
     // Clean up C++ side external player state
     ReturnToStandaloneMode();
-
   }
   else
   {
@@ -1859,6 +1888,7 @@ void CXBMCApp::ReturnToStandaloneMode()
   m_resumePositionMs.store(0, std::memory_order_relaxed);
   m_resumeApplied.store(false, std::memory_order_relaxed);
   m_externalPlaybackStartedGeneration.store(0, std::memory_order_relaxed);
+  m_externalPlaybackReadiness.Reset();
   m_externalPlaybackStartedAtSteadyMs.store(0, std::memory_order_relaxed);
   m_lastPlaybackTimeMs.store(0, std::memory_order_relaxed);
   m_lastPlaybackDurationMs.store(0, std::memory_order_relaxed);
@@ -1869,8 +1899,7 @@ void CXBMCApp::ReturnToStandaloneMode()
       "CXBMCApp: Returned to standalone mode, TraktScrobbler and SubtitleDownloader deinitialized");
 }
 
-void CXBMCApp::HandoffWarmExternalPlayerTask(uint64_t generation,
-                                             const std::string& requestId)
+void CXBMCApp::HandoffWarmExternalPlayerTask(uint64_t generation, const std::string& requestId)
 {
   call_method<void>(m_context, "handoffWarmExternalPlayerTask", "(JJLjava/lang/String;)V",
                     static_cast<jlong>(m_jumpgateBackLifecycleToken),
@@ -2332,11 +2361,7 @@ void CXBMCApp::CommitExternalPlaybackOpenFailure(uint64_t token)
       m_externalPlaybackDispatchToken = 0;
       m_externalPlaybackDispatchRequestId.clear();
       m_externalPlaybackDispatchPayload.reset();
-      if (m_pendingExternalPlaybackStopToken == token)
-      {
-        m_pendingExternalPlaybackStopGeneration = 0;
-        m_pendingExternalPlaybackStopToken = 0;
-      }
+      m_externalPlaybackStopMarker.ClearToken(token);
     }
   }
   const bool failed = CommitExternalPlaybackAdmissionFailure(token);
@@ -2376,15 +2401,13 @@ std::optional<uint64_t> CXBMCApp::BeginExternalPlaybackContinuation()
     return std::nullopt;
 
   const auto owner = m_playbackResultState.CurrentOwner(*lifecycleOperation);
-  if (!owner || !BeginExternalPlaybackStartupWatchdog(generation, admission->token,
-                                                       owner->requestId))
+  if (!owner ||
+      !BeginExternalPlaybackStartupWatchdog(generation, admission->token, owner->requestId))
   {
     CommitExternalPlaybackAdmissionFailure(admission->token);
     return std::nullopt;
   }
 
-  if (m_traktScrobbler)
-    m_traktScrobbler->SetPlaybackGeneration(generation, admission->token);
   return admission->token;
 }
 
@@ -2400,28 +2423,30 @@ bool CXBMCApp::CommitExternalPlaybackAdmissionFailure(uint64_t token)
     return false;
 
   std::optional<KODI::JUMPGATE::CJumpgatePlaybackAuthority::Event> canceled;
-  bool superseded = false;
+  bool terminalFailure = false;
   {
     auto authorityTransaction = m_playbackAuthority.BeginTransaction();
     canceled = authorityTransaction.CancelPendingAdmissionByToken(token);
-    superseded = canceled && authorityTransaction.HasNewerPlayback(canceled->token);
-    if (canceled && !superseded)
+    const auto active = authorityTransaction.GetActiveEvent();
+    terminalFailure = canceled && !authorityTransaction.HasNewerPlayback(canceled->token) &&
+                      (!active || active->generation != canceled->generation);
+    if (terminalFailure)
     {
       m_playbackResultState.Capture(canceled->generation, 0, 0);
       m_playbackResultState.Finish(canceled->generation, false);
     }
   }
 
-  if (canceled && !superseded && m_traktScrobbler)
-    m_traktScrobbler->CancelPlaybackGeneration(canceled->generation, canceled->token);
-  if (canceled && !superseded && m_jumpgateSubtitleController)
+  if (terminalFailure && m_traktScrobbler)
+    m_traktScrobbler->TerminalizePlaybackGeneration(canceled->generation);
+  if (terminalFailure && m_jumpgateSubtitleController)
     m_jumpgateSubtitleController->OnPlaybackTerminal(canceled->generation);
   if (canceled)
   {
     m_playbackStartupWatchdog.Cancel(canceled->token);
     CancelExternalPlaybackStartupWake(canceled->token);
   }
-  return canceled.has_value() && !superseded;
+  return terminalFailure;
 }
 
 bool CXBMCApp::BeginExternalPlaybackStartupWatchdog(uint64_t generation,
@@ -2429,8 +2454,8 @@ bool CXBMCApp::BeginExternalPlaybackStartupWatchdog(uint64_t generation,
                                                     const std::string& requestId)
 {
   CancelExternalPlaybackStartupWake();
-  if (!m_playbackStartupWatchdog.Begin(
-          {m_jumpgateBackLifecycleToken, generation, token, requestId}, SteadyClockNowMs()))
+  if (!m_playbackStartupWatchdog.Begin({m_jumpgateBackLifecycleToken, generation, token, requestId},
+                                       SteadyClockNowMs()))
   {
     return false;
   }
@@ -2450,8 +2475,7 @@ bool CXBMCApp::ScheduleExternalPlaybackStartupWake(uint64_t token)
   if (!reservation)
     return false;
 
-  auto state = std::make_shared<ExternalPlaybackStartupWake>();
-  state->playbackToken = token;
+  auto state = std::make_shared<KODI::JUMPGATE::CJumpgatePlaybackStartupWake>(token);
   std::thread worker;
   std::unique_lock publicationLock(m_externalPlaybackStartupWakeMutex);
   m_externalPlaybackStartupWake = state;
@@ -2460,48 +2484,20 @@ bool CXBMCApp::ScheduleExternalPlaybackStartupWake(uint64_t token)
     worker = std::thread(
         [state]
         {
-          std::unique_lock lock(state->mutex);
-          const auto absoluteDeadline =
-              std::chrono::steady_clock::now() +
+          state->Run(
+              std::chrono::milliseconds{KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_SOFT_DELAY_MS},
+              std::chrono::milliseconds{KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_WAKE_INTERVAL_MS},
               std::chrono::milliseconds{
-                  KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_ABSOLUTE_TIMEOUT_MS};
-          auto nextWake = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds{
-                              KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_SOFT_DELAY_MS};
-          while (!state->canceled)
-          {
-            if (state->condition.wait_until(lock, nextWake, [state] { return state->canceled; }))
-              break;
-            lock.unlock();
-            g_application.SignalPlayerEvent();
-            lock.lock();
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= absoluteDeadline)
-              break;
-            nextWake = std::min(
-                absoluteDeadline,
-                now + std::chrono::milliseconds{
-                          KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_WAKE_INTERVAL_MS});
-          }
-          state->finished = true;
-          lock.unlock();
-          state->condition.notify_all();
+                  KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_ABSOLUTE_TIMEOUT_MS +
+                  KODI::JUMPGATE::JUMPGATE_PLAYBACK_STARTUP_WAKE_DRAIN_MS},
+              [] { g_application.SignalPlayerEvent(); });
         });
-    registry->Adopt(
-        worker, std::move(reservation),
-        [state](std::chrono::milliseconds timeout)
-        {
-          std::unique_lock lock(state->mutex);
-          return state->condition.wait_for(lock, timeout, [state] { return state->finished; });
-        });
+    registry->Adopt(worker, std::move(reservation), [state](std::chrono::milliseconds timeout)
+                    { return state->WaitUntilFinished(timeout); });
   }
   catch (...)
   {
-    {
-      std::lock_guard lock(state->mutex);
-      state->canceled = true;
-    }
-    state->condition.notify_all();
+    state->Cancel();
     if (worker.joinable())
       worker.join();
     if (m_externalPlaybackStartupWake == state)
@@ -2515,21 +2511,17 @@ void CXBMCApp::CancelExternalPlaybackStartupWake(uint64_t token) noexcept
 {
   try
   {
-    std::shared_ptr<ExternalPlaybackStartupWake> state;
+    std::shared_ptr<KODI::JUMPGATE::CJumpgatePlaybackStartupWake> state;
     {
       std::lock_guard lock(m_externalPlaybackStartupWakeMutex);
       if (!m_externalPlaybackStartupWake ||
-          (token != 0 && m_externalPlaybackStartupWake->playbackToken != token))
+          (token != 0 && m_externalPlaybackStartupWake->PlaybackToken() != token))
       {
         return;
       }
       state = std::move(m_externalPlaybackStartupWake);
     }
-    {
-      std::lock_guard lock(state->mutex);
-      state->canceled = true;
-    }
-    state->condition.notify_all();
+    state->Cancel();
   }
   catch (...)
   {
@@ -2546,8 +2538,7 @@ void CXBMCApp::ProcessExternalPlaybackStartupWatchdog()
   if (signal->type == KODI::JUMPGATE::JumpgatePlaybackStartupSignalType::Delayed)
   {
     call_method<void>(m_context, "updateLoadingOverlayStartupDelay", "(Ljava/lang/String;I)V",
-                      jcast<jhstring>(signal->binding.requestId),
-                      static_cast<jint>(signal->stage));
+                      jcast<jhstring>(signal->binding.requestId), static_cast<jint>(signal->stage));
     return;
   }
 
@@ -2573,7 +2564,7 @@ void CXBMCApp::ProcessExternalPlaybackStartupWatchdog()
     auto authorityTransaction = m_playbackAuthority.BeginTransaction();
     const uint64_t activeToken = authorityTransaction.GetActiveToken();
     started = activeToken == signal->binding.playbackToken;
-    stopActivePlayback = activeToken != 0;
+    stopActivePlayback = started;
     if (started)
       expired = authorityTransaction.CommitPlaybackTerminal(signal->binding.playbackToken, true);
     else
@@ -2602,8 +2593,7 @@ void CXBMCApp::ProcessExternalPlaybackStartupWatchdog()
       mediaPayload = m_externalPlaybackDispatchPayload;
       if (!started)
       {
-        m_pendingExternalPlaybackStopGeneration = signal->binding.generation;
-        m_pendingExternalPlaybackStopToken = signal->binding.playbackToken;
+        m_externalPlaybackStopMarker.Set(signal->binding.generation, signal->binding.playbackToken);
         stopAfterDispatch = true;
       }
     }
@@ -2638,16 +2628,21 @@ void CXBMCApp::ProcessExternalPlaybackStartupWatchdog()
                                                  signal->binding.playbackToken);
   }
   m_playbackResultState.Finish(signal->binding.generation, false);
+  m_externalPlaybackReadiness.Terminal(signal->binding.playbackToken);
   if (m_jumpgateSubtitleController)
     m_jumpgateSubtitleController->OnPlaybackTerminal(signal->binding.generation);
   m_playbackStartupWatchdog.AcknowledgeTimeout(signal->binding);
   CancelExternalPlaybackStartupWake(signal->binding.playbackToken);
 
   if (mediaPayload && mediaPayload->Cancel())
+  {
     stopAfterDispatch = false;
+    std::lock_guard lock(m_externalPlaybackQueueMutex);
+    m_externalPlaybackStopMarker.ConsumeIfMatches(signal->binding.generation,
+                                                  signal->binding.playbackToken);
+  }
 
-  CLog::Log(LOGERROR,
-            "CXBMCApp: External playback startup timed out at stage {} for generation {}",
+  CLog::Log(LOGERROR, "CXBMCApp: External playback startup timed out at stage {} for generation {}",
             static_cast<int>(signal->stage), signal->binding.generation);
   DeliverPendingExternalPlayerResult(*lifecycleOperation, true);
   if (stopActivePlayback)
@@ -3142,6 +3137,7 @@ void CXBMCApp::PrepareJumpgateProfileAuthorityTransition()
   m_resumeApplied.store(false, std::memory_order_relaxed);
   m_resumePositionMs.store(0, std::memory_order_relaxed);
   m_externalPlaybackStartedGeneration.store(0, std::memory_order_relaxed);
+  m_externalPlaybackReadiness.Reset();
   m_externalPlaybackStartedAtSteadyMs.store(0, std::memory_order_relaxed);
 }
 
@@ -3327,8 +3323,8 @@ namespace
 constexpr const char* JUMPGATE_RELEASE_VALIDATION_ORIGIN = "https://jumpgate-uat.fly.dev";
 constexpr auto JUMPGATE_RELEASE_VALIDATION_APPLY_DELAY = std::chrono::seconds(8);
 constexpr std::array<std::string_view, 8> JUMPGATE_RELEASE_VALIDATION_SCENARIOS{
-    "normal",       "delayed-issue", "delayed-poll", "short-expiry",
-    "rate-limit",   "terminal-failure", "apply-delay", "apply-failure"};
+    "normal",     "delayed-issue",    "delayed-poll", "short-expiry",
+    "rate-limit", "terminal-failure", "apply-delay",  "apply-failure"};
 
 bool IsJumpgateReleaseValidationScenario(std::string_view scenario)
 {
@@ -3349,10 +3345,10 @@ void CXBMCApp::QueuePairingRedemption(std::string responseJson,
   m_pairingRedemptionOrigin = origin;
   m_pairingApplyProfileName = profileName;
   m_pairingApplyValidationScenario = validationScenario;
-  m_pairingApplyNotBefore = validationScenario == "apply-delay"
-                                ? std::chrono::steady_clock::now() +
-                                      JUMPGATE_RELEASE_VALIDATION_APPLY_DELAY
-                                : std::chrono::steady_clock::time_point{};
+  m_pairingApplyNotBefore =
+      validationScenario == "apply-delay"
+          ? std::chrono::steady_clock::now() + JUMPGATE_RELEASE_VALIDATION_APPLY_DELAY
+          : std::chrono::steady_clock::time_point{};
   m_pairingRedemptionPending = true;
 }
 
@@ -3460,7 +3456,7 @@ void CXBMCApp::StartBridgePairing(const std::string& validationScenario)
   const bool started = coordinator->Start(
       std::move(request),
       [this, validationScenario](std::string responseJson, const std::string& responseOrigin,
-                                const std::string& profileName)
+                                 const std::string& profileName)
       {
         // AndroidKeyStore and profile activation remain on Kodi's main thread.
         QueuePairingRedemption(std::move(responseJson), responseOrigin, profileName,
@@ -4218,13 +4214,12 @@ void CXBMCApp::ProcessSlow()
 
     const CVariant& playbackTokenValue =
         g_application.CurrentFileItem().GetProperty("jumpgate.playback_token");
-    const uint64_t playbackToken = playbackTokenValue.isUnsignedInteger()
-                                       ? playbackTokenValue.asUnsignedInteger()
-                                       : 0;
+    const uint64_t playbackToken =
+        playbackTokenValue.isUnsignedInteger() ? playbackTokenValue.asUnsignedInteger() : 0;
     if (totalTime > 0)
-      m_playbackStartupWatchdog.Advance(
-          playbackToken, KODI::JUMPGATE::JumpgatePlaybackStartupStage::ParserReady,
-          SteadyClockNowMs());
+      m_playbackStartupWatchdog.Advance(playbackToken,
+                                        KODI::JUMPGATE::JumpgatePlaybackStartupStage::ParserReady,
+                                        SteadyClockNowMs());
 
     // Hide loading overlay once the player clock is actually advancing.
     // Separate from position tracking: totalTime > 0 fires too early (file header parsed,
@@ -4235,7 +4230,13 @@ void CXBMCApp::ProcessSlow()
   }
 
   if (m_externalPlayerMode.load(std::memory_order_relaxed))
-    ProcessExternalPlaybackStartupWatchdog();
+  {
+    const uint64_t externalGeneration = m_playbackResultState.CurrentGeneration();
+    if (m_playbackResultState.IsExternalBackRequested(externalGeneration))
+      ConvergeExternalPlaybackBack(externalGeneration);
+    if (m_externalPlayerMode.load(std::memory_order_relaxed))
+      ProcessExternalPlaybackStartupWatchdog();
+  }
 
   // Apply source claims on the Kodi main thread before Trakt evaluates playback state.
   if (m_externalPlayerMode.load(std::memory_order_relaxed))
@@ -4998,8 +4999,8 @@ void CXBMCApp::onNewIntent(CJNIIntent intent, std::string preparedRequestId)
       }
       if (action == CJNIIntent::ACTION_VIEW)
       {
-        playbackAccepted = BeginExternalPlaybackStartupWatchdog(
-                               admissionGeneration, admissionToken, resultRequestId) &&
+        playbackAccepted = BeginExternalPlaybackStartupWatchdog(admissionGeneration, admissionToken,
+                                                                resultRequestId) &&
                            QueueExternalPlayback(std::move(item), admissionGeneration,
                                                  admissionToken, resultRequestId);
       }
@@ -5061,22 +5062,15 @@ void CXBMCApp::onBackLifecycleRetiring(
 bool CXBMCApp::DispatchExternalBack(
     const KODI::JUMPGATE::CJumpgateBackDispatcher::CommandContext& context)
 {
-  bool playbackStarted = false;
-  {
-    auto authorityTransaction = m_playbackAuthority.BeginTransaction();
-    playbackStarted = authorityTransaction.GetActiveToken() != 0;
-  }
-  if (!playbackStarted)
-  {
-    return context.Execute(
-        [this]
-        {
-          const bool requestCancellation =
-              call_method<jboolean>(m_context, "recordEarlyExternalPlayerBack", "()Z") == JNI_TRUE;
-          return CancelPendingExternalPlaybackFromBack() || requestCancellation;
-        });
-  }
-  return DispatchBackCommand(context, BackCommand::EXTERNAL_BACK);
+  if (DispatchBackCommand(context, BackCommand::EXTERNAL_BACK))
+    return true;
+
+  // Before native admission exists, Java still owns the prepared caller result.
+  return context.Execute(
+      [this]
+      {
+        return call_method<jboolean>(m_context, "recordEarlyExternalPlayerBack", "()Z") == JNI_TRUE;
+      });
 }
 
 bool CXBMCApp::DispatchKodiBack(
@@ -5117,13 +5111,9 @@ bool CXBMCApp::QueueBackCommand(
   payload->playbackGeneration = playbackGeneration != 0 ? playbackGeneration : currentGeneration;
   payload->playbackToken = playbackToken;
 
-  if (command == BackCommand::EXTERNAL_BACK && payload->playbackToken == 0)
-  {
-    auto authorityTransaction = m_playbackAuthority.BeginTransaction();
-    payload->playbackToken = authorityTransaction.GetActiveToken();
-  }
-  if ((command == BackCommand::EXTERNAL_BACK || command == BackCommand::CANCEL_PENDING_PLAYBACK) &&
-      (payload->playbackGeneration == 0 || payload->playbackToken == 0))
+  if ((command == BackCommand::EXTERNAL_BACK && payload->playbackGeneration == 0) ||
+      (command == BackCommand::CANCEL_PENDING_PLAYBACK &&
+       (payload->playbackGeneration == 0 || payload->playbackToken == 0)))
   {
     return false;
   }
@@ -5136,17 +5126,6 @@ bool CXBMCApp::ExecuteQueuedBackCommand(QueuedBackCommand& payload)
 {
   if (payload.command == BackCommand::CANCEL_PENDING_PLAYBACK)
   {
-    {
-      std::lock_guard lock(m_externalPlaybackQueueMutex);
-      if (m_pendingExternalPlaybackStopGeneration != payload.playbackGeneration ||
-          m_pendingExternalPlaybackStopToken != payload.playbackToken)
-      {
-        return false;
-      }
-      m_pendingExternalPlaybackStopGeneration = 0;
-      m_pendingExternalPlaybackStopToken = 0;
-    }
-
     const CFileItem& currentItem = g_application.CurrentFileItem();
     const CVariant& currentLifecycle = currentItem.GetProperty("jumpgate.lifecycle_token");
     const CVariant& currentPlayback = currentItem.GetProperty("jumpgate.playback_token");
@@ -5154,8 +5133,16 @@ bool CXBMCApp::ExecuteQueuedBackCommand(QueuedBackCommand& payload)
         currentLifecycle.isUnsignedInteger() ? currentLifecycle.asUnsignedInteger() : 0;
     const uint64_t playbackToken =
         currentPlayback.isUnsignedInteger() ? currentPlayback.asUnsignedInteger() : 0;
-    if (lifecycleToken != payload.lifecycleToken || playbackToken != payload.playbackToken)
-      return false;
+
+    {
+      std::lock_guard lock(m_externalPlaybackQueueMutex);
+      if (lifecycleToken != payload.lifecycleToken || playbackToken != payload.playbackToken ||
+          !m_externalPlaybackStopMarker.ConsumeIfMatches(payload.playbackGeneration,
+                                                         payload.playbackToken))
+      {
+        return false;
+      }
+    }
 
     g_application.OnAction(CAction(ACTION_STOP));
     return true;
@@ -5184,15 +5171,15 @@ bool CXBMCApp::ExecuteQueuedBackCommand(QueuedBackCommand& payload)
     return false;
   }
 
-  {
-    auto authorityTransaction = m_playbackAuthority.BeginTransaction();
-    if (authorityTransaction.GetActiveToken() != payload.playbackToken)
-      return false;
-  }
-
   CGUIComponent* gui = CServiceBroker::GetGUI();
   if (gui == nullptr)
-    return false;
+  {
+    const bool backRequested =
+        m_playbackResultState.RequestExternalBack(payload.playbackGeneration);
+    const bool requestCancellation =
+        call_method<jboolean>(m_context, "recordEarlyExternalPlayerBack", "()Z") == JNI_TRUE;
+    return backRequested || requestCancellation;
+  }
 
   auto& windowManager = gui->GetWindowManager();
   CGUIDialog* videoOsd = windowManager.GetDialog(WINDOW_DIALOG_VIDEO_OSD);
@@ -5210,11 +5197,11 @@ bool CXBMCApp::ExecuteQueuedBackCommand(QueuedBackCommand& payload)
     return true;
   }
 
-  if (CancelPendingExternalPlaybackFromBack())
-    return true;
-  ExitExternalPlaybackForBack(payload.playbackToken);
-  g_application.OnAction(CAction(ACTION_STOP));
-  return true;
+  const bool backRequested = m_playbackResultState.RequestExternalBack(payload.playbackGeneration);
+  const bool requestCancellation =
+      call_method<jboolean>(m_context, "recordEarlyExternalPlayerBack", "()Z") == JNI_TRUE;
+  return ConvergeExternalPlaybackBack(payload.playbackGeneration) || backRequested ||
+         requestCancellation;
 }
 
 void CXBMCApp::CancelQueuedBackCommand(const QueuedBackCommand& payload) noexcept
@@ -5262,7 +5249,8 @@ void CXBMCApp::ExecuteQueuedExternalPlayback(QueuedExternalPlayback& payload)
     return;
   }
   if (!m_externalPlayerMode.load(std::memory_order_relaxed) ||
-      !m_playbackResultState.IsCurrent(payload.admissionGeneration))
+      !m_playbackResultState.IsCurrent(payload.admissionGeneration) ||
+      m_playbackResultState.IsExternalBackRequested(payload.admissionGeneration))
   {
     failAdmission();
     return;
@@ -5300,9 +5288,9 @@ void CXBMCApp::ExecuteQueuedExternalPlayback(QueuedExternalPlayback& payload)
     return;
   }
 
-  m_playbackStartupWatchdog.Advance(
-      payload.admissionToken, KODI::JUMPGATE::JumpgatePlaybackStartupStage::Dispatched,
-      SteadyClockNowMs());
+  m_playbackStartupWatchdog.Advance(payload.admissionToken,
+                                    KODI::JUMPGATE::JumpgatePlaybackStartupStage::Dispatched,
+                                    SteadyClockNowMs());
 
   const auto app = shared_from_this();
   auto mediaPayload = messenger->PostMsgOwned(
@@ -5332,8 +5320,10 @@ void CXBMCApp::ExecuteQueuedExternalPlayback(QueuedExternalPlayback& payload)
     {
       m_externalPlaybackDispatchPayload = mediaPayload;
       cancelBeforeExecution =
-          m_pendingExternalPlaybackStopGeneration == payload.admissionGeneration &&
-          m_pendingExternalPlaybackStopToken == payload.admissionToken;
+          m_externalPlaybackStopMarker.Matches(payload.admissionGeneration, payload.admissionToken);
+      cancelBeforeExecution =
+          cancelBeforeExecution ||
+          m_playbackResultState.IsExternalBackRequested(payload.admissionGeneration);
     }
   }
 
@@ -5375,12 +5365,7 @@ void CXBMCApp::CancelQueuedMediaPlayback(
         m_externalPlaybackDispatchRequestId.clear();
         m_externalPlaybackDispatchPayload.reset();
       }
-      if (m_pendingExternalPlaybackStopGeneration == admissionGeneration &&
-          m_pendingExternalPlaybackStopToken == admissionToken)
-      {
-        m_pendingExternalPlaybackStopGeneration = 0;
-        m_pendingExternalPlaybackStopToken = 0;
-      }
+      m_externalPlaybackStopMarker.ConsumeIfMatches(admissionGeneration, admissionToken);
     }
 
     if (!CJNIMainActivity::GetJumpgateBackDispatcher().IsCurrentLifecycle(lifecycleToken) ||
@@ -5411,8 +5396,7 @@ void CXBMCApp::CancelExternalPlaybackForLifecycleTeardown() noexcept
       if (generation == 0 || token == 0)
         return;
 
-      m_pendingExternalPlaybackStopGeneration = generation;
-      m_pendingExternalPlaybackStopToken = token;
+      m_externalPlaybackStopMarker.Set(generation, token);
       mediaPayload = m_externalPlaybackDispatchPayload;
     }
 
@@ -5478,13 +5462,12 @@ void CXBMCApp::CancelQueuedExternalPlayerResult(const QueuedExternalPlayerResult
   {
     return;
   }
-  PostExternalPlayerResultConvergence(payload.generation, payload.requestId,
-                                      payload.wasStandalone);
+  PostExternalPlayerResultConvergence(payload.generation, payload.requestId, payload.wasStandalone);
 }
 
 void CXBMCApp::PostExternalPlayerResultConvergence(uint64_t generation,
-                                                    const std::string& requestId,
-                                                    bool wasStandalone) noexcept
+                                                   const std::string& requestId,
+                                                   bool wasStandalone) noexcept
 {
   try
   {
@@ -5546,53 +5529,99 @@ void CXBMCApp::ConvergeExternalPlayerResult(uint64_t generation,
   DeliverPendingExternalPlayerResult(lifecycleOperation);
 }
 
-bool CXBMCApp::CancelPendingExternalPlaybackFromBack()
+bool CXBMCApp::ResolveExternalPlaybackBack(
+    KODI::JUMPGATE::CJumpgatePlaybackResultState::LifecycleOperation& lifecycleOperation,
+    uint64_t generation,
+    uint64_t& activePlaybackToken)
 {
-  auto lifecycleOperation = m_playbackResultState.TryBeginLifecycleOperation();
-  if (!lifecycleOperation)
-    return false;
-  const uint64_t generation = m_playbackResultState.CurrentGeneration();
-  const auto owner = m_playbackResultState.CurrentOwner(*lifecycleOperation);
+  activePlaybackToken = 0;
+  const auto owner = m_playbackResultState.CurrentOwner(lifecycleOperation);
   if (generation == 0 || !owner || owner->generation != generation)
     return false;
 
-  std::optional<KODI::JUMPGATE::CJumpgatePlaybackAuthority::Event> canceled;
+  std::vector<KODI::JUMPGATE::CJumpgatePlaybackAuthority::Event> canceled;
+  KODI::JUMPGATE::CJumpgatePlaybackAuthority::Event lateStopOwner;
+  bool finishCurrentResult = false;
   bool queueLateStop = false;
   std::shared_ptr<KODI::MESSAGING::COwnedThreadMessagePayload> queuedMediaPayload;
   {
     std::lock_guard queueLock(m_externalPlaybackQueueMutex);
     auto authorityTransaction = m_playbackAuthority.BeginTransaction();
-    canceled = authorityTransaction.CancelPendingAdmission(generation);
-    if (!canceled)
-      return false;
+    auto resolution = authorityTransaction.ResolveBack(generation);
+    canceled = std::move(resolution.canceled);
+    if (resolution.active)
+      activePlaybackToken = resolution.active->token;
+    finishCurrentResult = !resolution.active || resolution.active->generation != generation;
 
-    queueLateStop = m_externalPlaybackDispatchGeneration == canceled->generation &&
-                    m_externalPlaybackDispatchToken == canceled->token;
-    if (queueLateStop)
+    const auto selection = KODI::JUMPGATE::SelectJumpgatePlaybackCancellation(
+        canceled, m_externalPlaybackDispatchToken);
+    if (selection)
     {
-      m_pendingExternalPlaybackStopGeneration = canceled->generation;
-      m_pendingExternalPlaybackStopToken = canceled->token;
-      queuedMediaPayload = m_externalPlaybackDispatchPayload;
+      lateStopOwner = selection->newest;
+      queueLateStop = selection->dispatched &&
+                      m_externalPlaybackDispatchGeneration == selection->dispatched->generation;
+      if (queueLateStop)
+      {
+        lateStopOwner = *selection->dispatched;
+        m_externalPlaybackStopMarker.Set(lateStopOwner.generation, lateStopOwner.token);
+        queuedMediaPayload = m_externalPlaybackDispatchPayload;
+      }
     }
   }
 
   if (queuedMediaPayload && queuedMediaPayload->Cancel())
+  {
     queueLateStop = false;
+    std::lock_guard queueLock(m_externalPlaybackQueueMutex);
+    m_externalPlaybackStopMarker.ConsumeIfMatches(lateStopOwner.generation, lateStopOwner.token);
+  }
 
-  if (!m_playbackResultState.Finish(canceled->generation, false))
-    return false;
-  if (m_traktScrobbler)
-    m_traktScrobbler->CancelPlaybackGeneration(canceled->generation, canceled->token);
-  if (m_jumpgateSubtitleController)
-    m_jumpgateSubtitleController->OnPlaybackTerminal(canceled->generation);
+  for (const auto& event : canceled)
+  {
+    m_playbackStartupWatchdog.Cancel(event.token);
+    CancelExternalPlaybackStartupWake(event.token);
+  }
+
+  if (finishCurrentResult)
+  {
+    m_playbackResultState.Finish(generation, false);
+    if (m_traktScrobbler)
+      m_traktScrobbler->TerminalizePlaybackGeneration(generation);
+    if (m_jumpgateSubtitleController)
+      m_jumpgateSubtitleController->OnPlaybackTerminal(generation);
+  }
 
   if (queueLateStop)
   {
-    QueueBackCommand(BackCommand::CANCEL_PENDING_PLAYBACK, canceled->generation, canceled->token);
+    QueueBackCommand(BackCommand::CANCEL_PENDING_PLAYBACK, lateStopOwner.generation,
+                     lateStopOwner.token);
+  }
+  return true;
+}
+
+bool CXBMCApp::ConvergeExternalPlaybackBack(uint64_t generation)
+{
+  if (!m_playbackResultState.IsExternalBackRequested(generation))
+    return false;
+
+  auto lifecycleOperation = m_playbackResultState.TryBeginLifecycleOperation();
+  if (!lifecycleOperation)
+    return false;
+  const auto owner = m_playbackResultState.CurrentOwner(*lifecycleOperation);
+  if (!owner || owner->generation != generation)
+    return false;
+
+  uint64_t activePlaybackToken = 0;
+  if (!ResolveExternalPlaybackBack(*lifecycleOperation, generation, activePlaybackToken))
+    return false;
+  if (activePlaybackToken != 0)
+  {
+    ExitExternalPlaybackForBack(activePlaybackToken, *lifecycleOperation);
+    g_application.OnAction(CAction(ACTION_STOP));
+    return true;
   }
 
-  QueueExternalPlayerResult(canceled->generation, owner->requestId,
-                            m_wasStandalone.load(std::memory_order_relaxed));
+  DeliverPendingExternalPlayerResult(*lifecycleOperation, true);
   return true;
 }
 
@@ -5600,8 +5629,6 @@ bool CXBMCApp::ExecuteExternalBackCommand()
 {
   if (!m_externalPlayerMode.load(std::memory_order_relaxed))
     return false;
-  if (CancelPendingExternalPlaybackFromBack())
-    return true;
   return QueueBackCommand(BackCommand::EXTERNAL_BACK);
 }
 

@@ -14,6 +14,7 @@
 #include "filesystem/File.h"
 #include "filesystem/SpecialProtocol.h"
 #include "utils/JumpgateHistoryEventDispatcher.h"
+#include "utils/JumpgatePlaybackAttemptState.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -189,13 +190,13 @@ void TraktScrobbler::ProcessSlow()
   }
 }
 
-void TraktScrobbler::OnPlaybackStarted(bool resumed)
+void TraktScrobbler::OnPlaybackStarted(bool resumed, std::uint64_t attemptToken)
 {
   std::uint64_t generation = 0;
   const std::int64_t nowMs = GetMonotonicTimeMs();
   {
     std::unique_lock lock(m_critSection);
-    if (!m_initialized)
+    if (!m_initialized || attemptToken == 0 || attemptToken != m_playbackAttemptToken)
       return;
     m_playbackActive = true;
     m_playbackPaused = false;
@@ -209,28 +210,33 @@ void TraktScrobbler::OnPlaybackStarted(bool resumed)
   if (generation == 0)
     return;
 
-  std::lock_guard<std::mutex> lock(m_dispatcherMutex);
+  std::lock_guard<std::mutex> dispatcherLock(m_dispatcherMutex);
+  {
+    std::unique_lock stateLock(m_critSection);
+    if (!m_initialized || attemptToken != m_playbackAttemptToken)
+      return;
+  }
   if (m_dispatcher)
     m_dispatcher->PlaybackStarted(resumed, GetPlaybackSnapshot(nowMs), nowMs);
 }
 
-void TraktScrobbler::OnPlaybackPaused()
+void TraktScrobbler::OnPlaybackPaused(std::uint64_t attemptToken)
 {
   const std::int64_t nowMs = GetMonotonicTimeMs();
   {
     std::unique_lock lock(m_critSection);
-    if (!m_initialized)
+    if (!m_initialized || attemptToken == 0 || attemptToken != m_playbackAttemptToken)
       return;
   }
   const KODI::JUMPGATE::JumpgateHistorySnapshot snapshot = GetPlaybackSnapshot(nowMs);
+  std::lock_guard<std::mutex> dispatcherLock(m_dispatcherMutex);
   {
-    std::unique_lock lock(m_critSection);
-    if (!m_initialized)
+    std::unique_lock stateLock(m_critSection);
+    if (!m_initialized || attemptToken != m_playbackAttemptToken)
       return;
     m_playbackPaused = true;
     m_watchedTime.SetPaused(true);
   }
-  std::lock_guard<std::mutex> lock(m_dispatcherMutex);
   if (m_dispatcher)
     m_dispatcher->PlaybackPaused(snapshot);
 }
@@ -317,19 +323,35 @@ void TraktScrobbler::SetPlaybackGeneration(std::uint64_t generation, std::uint64
       return;
   }
   EnsureDispatcher();
-  bool advanced = false;
+  std::lock_guard<std::mutex> dispatcherLock(m_dispatcherMutex);
+  KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance advance;
   {
-    std::lock_guard<std::mutex> lock(m_dispatcherMutex);
-    advanced = m_dispatcher && m_dispatcher->AdvanceGeneration(generation);
+    std::unique_lock lock(m_critSection);
+    if (!m_initialized)
+      return;
+    advance = KODI::JUMPGATE::ClassifyJumpgatePlaybackAttemptAdvance(
+        m_playbackGeneration, m_playbackAttemptToken, generation, attemptToken);
+    if (advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::Invalid ||
+        advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::Duplicate ||
+        advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::Stale)
+    {
+      return;
+    }
   }
-  if (!advanced)
+  if (advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::NewGeneration)
   {
-    CLog::Log(LOGERROR, "TraktScrobbler: Playback generation rejected before terminal drain");
-    return;
+    const bool advanced = m_dispatcher && m_dispatcher->AdvanceGeneration(generation);
+    if (!advanced)
+    {
+      CLog::Log(LOGERROR, "TraktScrobbler: Playback generation rejected before terminal drain");
+      return;
+    }
   }
 
   std::unique_lock lock(m_critSection);
-  if (generation >= m_playbackGeneration)
+  advance = KODI::JUMPGATE::ClassifyJumpgatePlaybackAttemptAdvance(
+      m_playbackGeneration, m_playbackAttemptToken, generation, attemptToken);
+  if (advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::NewGeneration)
   {
     m_playbackGeneration = generation;
     m_playbackAttemptToken = attemptToken;
@@ -340,27 +362,62 @@ void TraktScrobbler::SetPlaybackGeneration(std::uint64_t generation, std::uint64
     m_sourceClaimResolved = false;
     m_sourceClaimAuthorized = false;
   }
+  else if (advance == KODI::JUMPGATE::JumpgatePlaybackAttemptAdvance::Continuation)
+  {
+    m_playbackAttemptToken = attemptToken;
+    m_playbackActive = false;
+    m_playbackPaused = false;
+    m_watchedTime.SetPlaying(false);
+    m_watchedTime.SetPaused(false);
+  }
 }
 
 void TraktScrobbler::CancelPlaybackGeneration(std::uint64_t generation, std::uint64_t attemptToken)
 {
+  CancelPlaybackGenerationInternal(generation, attemptToken);
+}
+
+void TraktScrobbler::TerminalizePlaybackGeneration(std::uint64_t generation)
+{
+  CancelPlaybackGenerationInternal(generation, 0);
+}
+
+void TraktScrobbler::CancelPlaybackGenerationInternal(std::uint64_t generation,
+                                                      std::uint64_t expectedAttemptToken)
+{
+  const std::int64_t nowMs = GetMonotonicTimeMs();
+  std::lock_guard<std::mutex> dispatcherLock(m_dispatcherMutex);
+  std::uint64_t publishedAttemptToken = 0;
   {
     std::unique_lock lock(m_critSection);
-    if (generation != m_playbackGeneration || attemptToken == 0 ||
-        attemptToken != m_playbackAttemptToken)
+    const auto selected = KODI::JUMPGATE::SelectJumpgatePublishedAttemptToken(
+        m_playbackGeneration, m_playbackAttemptToken, generation);
+    if (!selected || (expectedAttemptToken != 0 && expectedAttemptToken != *selected))
     {
       return;
     }
+    publishedAttemptToken = *selected;
   }
 
-  StopForReplacement(false);
+  const KODI::JUMPGATE::JumpgateHistorySnapshot snapshot = GetPlaybackSnapshot(nowMs);
   {
-    std::lock_guard<std::mutex> lock(m_dispatcherMutex);
-    if (m_dispatcher)
-      m_dispatcher->CancelGeneration(generation);
+    std::unique_lock lock(m_critSection);
+    if (generation != m_playbackGeneration || publishedAttemptToken != m_playbackAttemptToken)
+      return;
+    m_playbackActive = false;
+    m_playbackPaused = false;
+    m_watchedTime.SetPlaying(false);
+    m_watchedTime.SetPaused(false);
+    m_sourceClaimResolved = false;
+    m_sourceClaimAuthorized = false;
+  }
+  if (m_dispatcher)
+  {
+    m_dispatcher->FinishTerminal(generation, false, snapshot);
+    m_dispatcher->CancelGeneration(generation);
   }
   std::unique_lock lock(m_critSection);
-  if (generation == m_playbackGeneration && attemptToken == m_playbackAttemptToken)
+  if (generation == m_playbackGeneration && publishedAttemptToken == m_playbackAttemptToken)
   {
     m_playbackAttemptToken = 0;
     m_playbackActive = false;

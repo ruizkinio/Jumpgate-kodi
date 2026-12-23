@@ -119,9 +119,9 @@ std::optional<CJumpgatePlaybackAuthority::Event> CJumpgatePlaybackAuthority::Tra
 }
 
 std::optional<CJumpgatePlaybackAuthority::Event> CJumpgatePlaybackAuthority::Transaction::
-    CommitPlaybackResumed() const
+    CommitPlaybackResumed(Token token) const
 {
-  if (m_owner->m_activeToken == 0)
+  if (token == 0 || token != m_owner->m_activeToken)
     return std::nullopt;
   for (auto event = m_owner->m_startedTokens.rbegin(); event != m_owner->m_startedTokens.rend();
        ++event)
@@ -214,6 +214,26 @@ std::optional<CJumpgatePlaybackAuthority::Event> CJumpgatePlaybackAuthority::Tra
   return event;
 }
 
+std::vector<CJumpgatePlaybackAuthority::Event> CJumpgatePlaybackAuthority::Transaction::
+    CancelPendingAdmissions(uint64_t generation)
+{
+  std::vector<Event> canceled;
+  auto pending = m_owner->m_pendingAdmissions.begin();
+  while (pending != m_owner->m_pendingAdmissions.end())
+  {
+    if (generation == 0 || pending->generation == generation)
+    {
+      canceled.emplace_back(*pending);
+      pending = m_owner->m_pendingAdmissions.erase(pending);
+    }
+    else
+    {
+      ++pending;
+    }
+  }
+  return canceled;
+}
+
 std::optional<CJumpgatePlaybackAuthority::Event> CJumpgatePlaybackAuthority::Transaction::
     CancelPendingAdmissionByToken(Token token)
 {
@@ -247,6 +267,24 @@ bool CJumpgatePlaybackAuthority::Transaction::HasNewerPlayback(Token token) cons
          std::any_of(m_owner->m_startedTokens.begin(), m_owner->m_startedTokens.end(), isNewer);
 }
 
+std::optional<CJumpgatePlaybackAuthority::Event> CJumpgatePlaybackAuthority::Transaction::
+    GetActiveEvent() const
+{
+  const auto active =
+      std::find_if(m_owner->m_startedTokens.rbegin(), m_owner->m_startedTokens.rend(),
+                   [this](const Event& event) { return event.token == m_owner->m_activeToken; });
+  return active == m_owner->m_startedTokens.rend() ? std::nullopt : std::optional<Event>{*active};
+}
+
+CJumpgatePlaybackAuthority::BackResolution CJumpgatePlaybackAuthority::Transaction::ResolveBack(
+    uint64_t generation)
+{
+  BackResolution resolution;
+  resolution.active = GetActiveEvent();
+  resolution.canceled = CancelPendingAdmissions(generation);
+  return resolution;
+}
+
 CJumpgatePlaybackAuthority::Token CJumpgatePlaybackAuthority::Transaction::GetActiveToken() const
 {
   return m_owner->m_activeToken;
@@ -255,6 +293,65 @@ CJumpgatePlaybackAuthority::Token CJumpgatePlaybackAuthority::Transaction::GetAc
 CJumpgatePlaybackAuthority::Transaction CJumpgatePlaybackAuthority::BeginTransaction()
 {
   return Transaction(*this);
+}
+
+std::optional<JumpgatePlaybackCancellationSelection> SelectJumpgatePlaybackCancellation(
+    const std::vector<CJumpgatePlaybackAuthority::Event>& canceled,
+    CJumpgatePlaybackAuthority::Token dispatchedToken)
+{
+  if (canceled.empty())
+    return std::nullopt;
+
+  JumpgatePlaybackCancellationSelection selection;
+  selection.newest = canceled.back();
+  if (dispatchedToken != 0)
+  {
+    const auto dispatched =
+        std::find_if(canceled.begin(), canceled.end(),
+                     [dispatchedToken](const CJumpgatePlaybackAuthority::Event& event)
+                     { return event.token == dispatchedToken; });
+    if (dispatched != canceled.end())
+      selection.dispatched = *dispatched;
+  }
+  return selection;
+}
+
+bool CJumpgatePlaybackStopMarker::Set(uint64_t generation, CJumpgatePlaybackAuthority::Token token)
+{
+  if (generation == 0 || token == 0)
+    return false;
+  m_generation = generation;
+  m_token = token;
+  return true;
+}
+
+bool CJumpgatePlaybackStopMarker::Matches(uint64_t generation,
+                                          CJumpgatePlaybackAuthority::Token token) const
+{
+  return generation != 0 && token != 0 && generation == m_generation && token == m_token;
+}
+
+bool CJumpgatePlaybackStopMarker::ConsumeIfMatches(uint64_t generation,
+                                                   CJumpgatePlaybackAuthority::Token token)
+{
+  if (!Matches(generation, token))
+    return false;
+  Reset();
+  return true;
+}
+
+bool CJumpgatePlaybackStopMarker::ClearToken(CJumpgatePlaybackAuthority::Token token)
+{
+  if (token == 0 || token != m_token)
+    return false;
+  Reset();
+  return true;
+}
+
+void CJumpgatePlaybackStopMarker::Reset()
+{
+  m_generation = 0;
+  m_token = 0;
 }
 
 } // namespace KODI::JUMPGATE

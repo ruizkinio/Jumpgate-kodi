@@ -30,8 +30,8 @@ public:
   void Deinitialize(bool drainHistory = true);
   void ProcessSlow();
 
-  void OnPlaybackStarted(bool resumed);
-  void OnPlaybackPaused();
+  void OnPlaybackStarted(bool resumed, std::uint64_t attemptToken);
+  void OnPlaybackPaused(std::uint64_t attemptToken);
   void SetBackgrounded(bool backgrounded);
   KODI::JUMPGATE::JumpgateHistoryTerminalResult StopForReplacement(bool completed = false);
 
@@ -39,6 +39,7 @@ public:
       const std::string& imdbId, const std::string& title, int year, int season, int episode);
   void SetPlaybackGeneration(std::uint64_t generation, std::uint64_t attemptToken);
   void CancelPlaybackGeneration(std::uint64_t generation, std::uint64_t attemptToken);
+  void TerminalizePlaybackGeneration(std::uint64_t generation);
   bool SetClaimedContentInfo(std::uint64_t generation,
                              const std::string& profileId,
                              const std::string& deviceId,
@@ -85,6 +86,8 @@ public:
 
 private:
   void EnsureDispatcher();
+  void CancelPlaybackGenerationInternal(std::uint64_t generation,
+                                        std::uint64_t expectedAttemptToken);
   bool IdentifyContent();
   bool IsTraktIdentityAuthorized() const;
   std::string NormalizeBridgeOrigin(const std::string& url) const;

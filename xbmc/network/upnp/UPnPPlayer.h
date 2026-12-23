@@ -32,7 +32,7 @@ public:
   ~CUPnPPlayer() override;
 
   bool OpenFile(const CFileItem& file, const CPlayerOptions& options) override;
-  bool QueueNextFile(const CFileItem &file) override;
+  bool QueueNextFile(const CFileItem& file) override;
   bool CloseFile(bool reopen = false) override;
   bool IsPlaying() const override;
   void Pause() override;
@@ -49,7 +49,7 @@ public:
 
   bool IsCaching() const override { return false; }
   int GetCacheLevel() const override { return -1; }
-  bool OnAction(const CAction &action) override;
+  bool OnAction(const CAction& action) override;
 
   int PlayFile(const CFileItem& file,
                const CPlayerOptions& options,
@@ -68,7 +68,7 @@ private:
   bool StopRemotePlayback();
   bool VerifyRemotePlaybackStopped();
   void SetCallbackFile(const CFileItem& file);
-  bool HasCallbackFile() const;
+  std::unique_ptr<CFileItem> GetCallbackFile() const;
   std::unique_ptr<CFileItem> TakeCallbackFile();
 
   PLT_MediaController* m_control = nullptr;

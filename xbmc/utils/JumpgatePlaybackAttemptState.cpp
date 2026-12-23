@@ -24,6 +24,33 @@ std::optional<JumpgateRemovedPlaybackTerminal> DecodeJumpgateRemovedPlaybackTerm
                                          messageId == endedMessageId};
 }
 
+JumpgatePlaybackAttemptAdvance ClassifyJumpgatePlaybackAttemptAdvance(uint64_t currentGeneration,
+                                                                      uint64_t currentToken,
+                                                                      uint64_t nextGeneration,
+                                                                      uint64_t nextToken)
+{
+  if (nextGeneration == 0 || nextToken == 0)
+    return JumpgatePlaybackAttemptAdvance::Invalid;
+  if (nextGeneration < currentGeneration ||
+      (nextGeneration == currentGeneration && nextToken < currentToken))
+  {
+    return JumpgatePlaybackAttemptAdvance::Stale;
+  }
+  if (nextGeneration == currentGeneration && nextToken == currentToken)
+    return JumpgatePlaybackAttemptAdvance::Duplicate;
+  return nextGeneration > currentGeneration ? JumpgatePlaybackAttemptAdvance::NewGeneration
+                                            : JumpgatePlaybackAttemptAdvance::Continuation;
+}
+
+std::optional<uint64_t> SelectJumpgatePublishedAttemptToken(uint64_t currentGeneration,
+                                                            uint64_t currentToken,
+                                                            uint64_t terminalGeneration)
+{
+  if (terminalGeneration == 0 || terminalGeneration != currentGeneration || currentToken == 0)
+    return std::nullopt;
+  return currentToken;
+}
+
 bool CJumpgatePlaybackAttemptState::Bind(uint64_t token, JumpgatePlaybackOpenMode mode)
 {
   if (token == 0)

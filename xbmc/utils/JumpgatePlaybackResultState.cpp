@@ -70,6 +70,7 @@ bool CJumpgatePlaybackResultState::Begin(LifecycleOperation& operation,
     m_durationMs = 0;
     m_requestId = std::move(requestId);
     m_finishedResult.reset();
+    m_externalBackGeneration = 0;
   }
 
   operation.m_generation = generation;
@@ -88,9 +89,27 @@ bool CJumpgatePlaybackResultState::Begin(uint64_t generation)
   m_positionMs = 0;
   m_durationMs = 0;
   if (!sameGeneration)
+  {
     m_requestId.clear();
+    m_externalBackGeneration = 0;
+  }
   m_finishedResult.reset();
   return true;
+}
+
+bool CJumpgatePlaybackResultState::RequestExternalBack(uint64_t generation)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (!m_pending || generation == 0 || generation != m_generation)
+    return false;
+  m_externalBackGeneration = generation;
+  return true;
+}
+
+bool CJumpgatePlaybackResultState::IsExternalBackRequested(uint64_t generation) const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return generation != 0 && generation == m_generation && generation == m_externalBackGeneration;
 }
 
 void CJumpgatePlaybackResultState::CloseAdmissions()
@@ -207,6 +226,7 @@ void CJumpgatePlaybackResultState::Reset()
   m_durationMs = 0;
   m_requestId.clear();
   m_finishedResult.reset();
+  m_externalBackGeneration = 0;
 }
 
 bool CJumpgatePlaybackResultState::Reset(uint64_t generation)
@@ -221,6 +241,7 @@ bool CJumpgatePlaybackResultState::Reset(uint64_t generation)
   m_durationMs = 0;
   m_requestId.clear();
   m_finishedResult.reset();
+  m_externalBackGeneration = 0;
   return true;
 }
 

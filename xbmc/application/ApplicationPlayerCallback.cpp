@@ -94,8 +94,7 @@ void CApplicationPlayerCallback::OnPlayBackOpenFailed(const CFileItem& file)
   if (!m_playbackAttempts.CancelOpen(token))
     return;
 #ifdef TARGET_ANDROID
-  const auto appTarget =
-      jni::CJNIMainActivity::AcquireAppInstance(GetJumpgateLifecycleToken(file));
+  const auto appTarget = jni::CJNIMainActivity::AcquireAppInstance(GetJumpgateLifecycleToken(file));
   if (auto* app = dynamic_cast<CXBMCApp*>(appTarget.get()))
     app->CommitExternalPlaybackOpenFailure(token);
 #endif
@@ -502,7 +501,22 @@ void CApplicationPlayerCallback::OnPlayBackPaused()
   CServiceBroker::GetXBPython().OnPlayBackPaused();
 #endif
 
-  CGUIMessage msg(GUI_MSG_PLAYBACK_PAUSED, 0, 0);
+  // Callbacks without an item cannot prove which playback attempt emitted them.
+  SendPlaybackPaused(0);
+}
+
+void CApplicationPlayerCallback::OnPlayBackPausedWithItem(const CFileItem& file)
+{
+#ifdef HAS_PYTHON
+  CServiceBroker::GetXBPython().OnPlayBackPaused();
+#endif
+
+  SendPlaybackPaused(GetPlaybackToken(file));
+}
+
+void CApplicationPlayerCallback::SendPlaybackPaused(uint64_t token)
+{
+  CGUIMessage msg(GUI_MSG_PLAYBACK_PAUSED, 0, 0, static_cast<int64_t>(token));
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
@@ -512,7 +526,22 @@ void CApplicationPlayerCallback::OnPlayBackResumed()
   CServiceBroker::GetXBPython().OnPlayBackResumed();
 #endif
 
-  CGUIMessage msg(GUI_MSG_PLAYBACK_RESUMED, 0, 0);
+  // Callbacks without an item cannot prove which playback attempt emitted them.
+  SendPlaybackResumed(0);
+}
+
+void CApplicationPlayerCallback::OnPlayBackResumedWithItem(const CFileItem& file)
+{
+#ifdef HAS_PYTHON
+  CServiceBroker::GetXBPython().OnPlayBackResumed();
+#endif
+
+  SendPlaybackResumed(GetPlaybackToken(file));
+}
+
+void CApplicationPlayerCallback::SendPlaybackResumed(uint64_t token)
+{
+  CGUIMessage msg(GUI_MSG_PLAYBACK_RESUMED, 0, 0, static_cast<int64_t>(token));
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 

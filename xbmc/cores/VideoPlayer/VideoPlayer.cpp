@@ -3733,9 +3733,9 @@ void CVideoPlayer::SetSpeed(float speed)
   if (iSpeed != currentSpeed)
   {
     if (iSpeed == DVD_PLAYSPEED_NORMAL)
-      m_callback.OnPlayBackResumed();
+      m_callback.OnPlayBackResumedWithItem(m_item);
     else if (iSpeed == DVD_PLAYSPEED_PAUSE)
-      m_callback.OnPlayBackPaused();
+      m_callback.OnPlayBackPausedWithItem(m_item);
 
     if (iSpeed == DVD_PLAYSPEED_NORMAL)
     {
@@ -4637,7 +4637,7 @@ bool CVideoPlayer::OnAction(const CAction &action)
           if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
           {
             SetPlaySpeed(DVD_PLAYSPEED_NORMAL);
-            m_callback.OnPlayBackResumed();
+            m_callback.OnPlayBackResumedWithItem(m_item);
           }
 
           // Let everyone know that we've gone to the menu

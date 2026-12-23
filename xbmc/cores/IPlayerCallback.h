@@ -27,7 +27,9 @@ public:
   virtual void OnPlayBackStarted(const CFileItem &file) = 0;
   virtual void OnPlayerCloseFile(const CFileItem& file, const CBookmark& bookmark) {}
   virtual void OnPlayBackPaused() {}
+  virtual void OnPlayBackPausedWithItem(const CFileItem&) { OnPlayBackPaused(); }
   virtual void OnPlayBackResumed() {}
+  virtual void OnPlayBackResumedWithItem(const CFileItem&) { OnPlayBackResumed(); }
   virtual void OnPlayBackStopped() = 0;
   virtual void OnPlayBackStoppedWithItem(const CFileItem&) { OnPlayBackStopped(); }
   virtual void OnPlayBackError() = 0;

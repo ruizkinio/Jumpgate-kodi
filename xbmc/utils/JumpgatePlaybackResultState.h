@@ -64,6 +64,8 @@ public:
   bool Begin(LifecycleOperation& operation, uint64_t generation);
   bool Begin(LifecycleOperation& operation, uint64_t generation, std::string requestId);
   bool Begin(uint64_t generation);
+  bool RequestExternalBack(uint64_t generation);
+  bool IsExternalBackRequested(uint64_t generation) const;
   void CloseAdmissions();
   bool AdmissionsClosed() const;
   std::optional<JumpgatePlaybackResult> Finish(uint64_t generation,
@@ -91,6 +93,7 @@ private:
   int64_t m_durationMs{0};
   std::string m_requestId;
   std::optional<JumpgatePlaybackResult> m_finishedResult;
+  uint64_t m_externalBackGeneration{0};
   bool m_admissionsClosed{false};
 };
 

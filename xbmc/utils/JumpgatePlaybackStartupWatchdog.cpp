@@ -14,6 +14,126 @@
 namespace KODI::JUMPGATE
 {
 
+bool CJumpgatePlaybackReadinessState::Begin(std::uint64_t playbackToken)
+{
+  if (playbackToken == 0)
+    return false;
+
+  std::lock_guard lock(m_mutex);
+  m_playbackToken = playbackToken;
+  m_ready = false;
+  m_paused = false;
+  return true;
+}
+
+bool CJumpgatePlaybackReadinessState::Pause(std::uint64_t playbackToken)
+{
+  std::lock_guard lock(m_mutex);
+  if (playbackToken == 0 || playbackToken != m_playbackToken || m_paused)
+    return false;
+  m_paused = true;
+  return true;
+}
+
+bool CJumpgatePlaybackReadinessState::Resume(std::uint64_t playbackToken)
+{
+  std::lock_guard lock(m_mutex);
+  if (playbackToken == 0 || playbackToken != m_playbackToken || !m_paused)
+    return false;
+  m_paused = false;
+  return true;
+}
+
+std::optional<bool> CJumpgatePlaybackReadinessState::MarkReady(std::uint64_t playbackToken)
+{
+  std::lock_guard lock(m_mutex);
+  if (playbackToken == 0 || playbackToken != m_playbackToken)
+    return std::nullopt;
+  m_ready = true;
+  return m_paused;
+}
+
+bool CJumpgatePlaybackReadinessState::IsReady(std::uint64_t playbackToken) const
+{
+  std::lock_guard lock(m_mutex);
+  return playbackToken != 0 && playbackToken == m_playbackToken && m_ready;
+}
+
+void CJumpgatePlaybackReadinessState::Terminal(std::uint64_t playbackToken)
+{
+  std::lock_guard lock(m_mutex);
+  if (playbackToken != m_playbackToken)
+    return;
+  m_playbackToken = 0;
+  m_ready = false;
+  m_paused = false;
+}
+
+void CJumpgatePlaybackReadinessState::Reset()
+{
+  std::lock_guard lock(m_mutex);
+  m_playbackToken = 0;
+  m_ready = false;
+  m_paused = false;
+}
+
+CJumpgatePlaybackStartupWake::CJumpgatePlaybackStartupWake(std::uint64_t playbackToken)
+  : m_playbackToken(playbackToken)
+{
+}
+
+void CJumpgatePlaybackStartupWake::Run(std::chrono::milliseconds initialDelay,
+                                       std::chrono::milliseconds interval,
+                                       std::chrono::milliseconds maximumDuration,
+                                       const std::function<void()>& publish)
+{
+  std::unique_lock lock(m_mutex);
+  if (m_started)
+    return;
+  m_started = true;
+  if (m_playbackToken == 0 || initialDelay.count() < 0 || interval.count() <= 0 ||
+      maximumDuration.count() <= 0 || !publish)
+  {
+    m_finished = true;
+    lock.unlock();
+    m_condition.notify_all();
+    return;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + maximumDuration;
+  auto nextWake = std::min(std::chrono::steady_clock::now() + initialDelay, deadline);
+  while (!m_canceled)
+  {
+    if (m_condition.wait_until(lock, nextWake, [this] { return m_canceled; }))
+      break;
+
+    // Cancellation waits behind publication, fencing stale attempts from replacements.
+    publish();
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+      break;
+    nextWake = std::min(now + interval, deadline);
+  }
+  m_finished = true;
+  lock.unlock();
+  m_condition.notify_all();
+}
+
+void CJumpgatePlaybackStartupWake::Cancel()
+{
+  {
+    std::lock_guard lock(m_mutex);
+    m_canceled = true;
+  }
+  m_condition.notify_all();
+}
+
+bool CJumpgatePlaybackStartupWake::WaitUntilFinished(std::chrono::milliseconds timeout)
+{
+  std::unique_lock lock(m_mutex);
+  return m_condition.wait_for(lock, timeout, [this] { return m_finished; });
+}
+
 CJumpgatePlaybackStartupWatchdog::CJumpgatePlaybackStartupWatchdog(
     JumpgatePlaybackStartupThresholds thresholds)
   : m_thresholds(thresholds)

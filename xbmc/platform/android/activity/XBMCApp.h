@@ -133,8 +133,8 @@ public:
         KODI::JUMPGATE::CJumpgateBackDispatcher::INVALID_PUBLICATION_TOKEN)
       throw std::runtime_error("Unable to publish CXBMCApp Back sink");
 
-    auto jniTarget = std::shared_ptr<CJNIMainActivity>(
-        app, static_cast<CJNIMainActivity*>(app.get()));
+    auto jniTarget =
+        std::shared_ptr<CJNIMainActivity>(app, static_cast<CJNIMainActivity*>(app.get()));
     app->m_jumpgateAppPublicationToken = CJNIMainActivity::PublishAppInstance(
         app->m_jumpgateBackLifecycleToken, std::move(jniTarget));
     if (app->m_jumpgateAppPublicationToken == 0)
@@ -250,7 +250,7 @@ public:
   // Playback callbacks
   void OnPlayBackStarted(bool resumed = false, uint64_t token = 0);
   void OnPlayBackAVStarted(uint64_t token);
-  void OnPlayBackPaused();
+  void OnPlayBackPaused(uint64_t token = 0);
   void OnPlayBackStopped(bool completed = false);
   void CommitExternalPlaybackOpenFailure(uint64_t token);
   void CommitExternalPlaybackTerminal(bool completed, uint64_t token, bool started);
@@ -410,18 +410,17 @@ private:
   struct QueuedBackCommand;
   struct QueuedExternalPlayback;
   struct QueuedExternalPlayerResult;
-  struct ExternalPlaybackStartupWake;
   bool QueueBackCommand(BackCommand command,
-                         uint64_t playbackGeneration = 0,
-                         uint64_t playbackToken = 0,
-                         std::optional<KODI::JUMPGATE::CJumpgateBackDispatcher::CommandContext>
-                             context = std::nullopt);
+                        uint64_t playbackGeneration = 0,
+                        uint64_t playbackToken = 0,
+                        std::optional<KODI::JUMPGATE::CJumpgateBackDispatcher::CommandContext>
+                            context = std::nullopt);
   bool ExecuteQueuedBackCommand(QueuedBackCommand& command);
   void CancelQueuedBackCommand(const QueuedBackCommand& command) noexcept;
   bool QueueExternalPlayback(std::unique_ptr<CFileItem> item,
-                              uint64_t admissionGeneration,
-                              uint64_t admissionToken,
-                              std::string resultRequestId);
+                             uint64_t admissionGeneration,
+                             uint64_t admissionToken,
+                             std::string resultRequestId);
   void ExecuteQueuedExternalPlayback(QueuedExternalPlayback& playback);
   void CancelQueuedExternalPlayback(const QueuedExternalPlayback& playback) noexcept;
   void CancelQueuedMediaPlayback(
@@ -430,9 +429,7 @@ private:
       uint64_t admissionToken,
       const std::string& resultRequestId) noexcept;
   void CancelExternalPlaybackForLifecycleTeardown() noexcept;
-  bool QueueExternalPlayerResult(uint64_t generation,
-                                 std::string requestId,
-                                 bool wasStandalone);
+  bool QueueExternalPlayerResult(uint64_t generation, std::string requestId, bool wasStandalone);
   void ExecuteQueuedExternalPlayerResult(const QueuedExternalPlayerResult& result);
   void CancelQueuedExternalPlayerResult(const QueuedExternalPlayerResult& result) noexcept;
   void PostExternalPlayerResultConvergence(uint64_t generation,
@@ -443,8 +440,14 @@ private:
                                     const std::string& requestId,
                                     bool wasStandalone);
   void HandoffWarmExternalPlayerTask(uint64_t generation, const std::string& requestId);
-  void ExitExternalPlaybackForBack(uint64_t playbackToken);
-  bool CancelPendingExternalPlaybackFromBack();
+  void ExitExternalPlaybackForBack(
+      uint64_t playbackToken,
+      KODI::JUMPGATE::CJumpgatePlaybackResultState::LifecycleOperation& lifecycleOperation);
+  bool ResolveExternalPlaybackBack(
+      KODI::JUMPGATE::CJumpgatePlaybackResultState::LifecycleOperation& lifecycleOperation,
+      uint64_t generation,
+      uint64_t& activePlaybackToken);
+  bool ConvergeExternalPlaybackBack(uint64_t generation);
   bool ScheduleExternalPlaybackStartupWake(uint64_t token);
   void CancelExternalPlaybackStartupWake(uint64_t token = 0) noexcept;
   bool ExecuteExternalBackCommand();
@@ -507,6 +510,7 @@ private:
   std::atomic<int64_t> m_resumePositionMs{0};
   std::atomic<bool> m_resumeApplied{false}; // Prevents double-seek from content-ID resume
   std::atomic<uint64_t> m_externalPlaybackStartedGeneration{0};
+  KODI::JUMPGATE::CJumpgatePlaybackReadinessState m_externalPlaybackReadiness;
   std::atomic<int64_t> m_externalPlaybackStartedAtSteadyMs{0};
 
   // Resume store file
@@ -544,15 +548,13 @@ private:
   KODI::JUMPGATE::CJumpgatePlaybackResultState m_playbackResultState;
   KODI::JUMPGATE::CJumpgatePlaybackStartupWatchdog m_playbackStartupWatchdog;
   std::mutex m_externalPlaybackStartupWakeMutex;
-  std::shared_ptr<ExternalPlaybackStartupWake> m_externalPlaybackStartupWake;
+  std::shared_ptr<KODI::JUMPGATE::CJumpgatePlaybackStartupWake> m_externalPlaybackStartupWake;
   std::mutex m_externalPlaybackQueueMutex;
   uint64_t m_externalPlaybackDispatchGeneration{0};
   uint64_t m_externalPlaybackDispatchToken{0};
   std::string m_externalPlaybackDispatchRequestId;
-  std::shared_ptr<KODI::MESSAGING::COwnedThreadMessagePayload>
-      m_externalPlaybackDispatchPayload;
-  uint64_t m_pendingExternalPlaybackStopGeneration{0};
-  uint64_t m_pendingExternalPlaybackStopToken{0};
+  std::shared_ptr<KODI::MESSAGING::COwnedThreadMessagePayload> m_externalPlaybackDispatchPayload;
+  KODI::JUMPGATE::CJumpgatePlaybackStopMarker m_externalPlaybackStopMarker;
   std::atomic<uint64_t> m_rejectedPlaybackResultGeneration{1};
   KODI::JUMPGATE::CJumpgateShutdownCoordinator m_shutdownCoordinator;
   std::atomic<bool> m_settingsRequested{false};

@@ -166,7 +166,8 @@ TEST(TestJumpgatePlaybackAuthority, ResumeKeepsExistingTokenAndStopAllowsMutatio
     const auto startedEvent = transaction.CommitPlaybackStarted(9, admission->token);
     ASSERT_TRUE(startedEvent);
     started = *startedEvent;
-    const auto resumed = transaction.CommitPlaybackResumed();
+    EXPECT_FALSE(transaction.CommitPlaybackResumed(started.token + 1));
+    const auto resumed = transaction.CommitPlaybackResumed(started.token);
     ASSERT_TRUE(resumed);
     EXPECT_EQ(resumed->token, started.token);
     EXPECT_EQ(resumed->generation, started.generation);
@@ -185,9 +186,21 @@ TEST(TestJumpgatePlaybackAuthority, ResumeWithoutActivePlaybackDoesNotAllocateTo
 {
   CJumpgatePlaybackAuthority authority;
   auto transaction = authority.BeginTransaction();
-  EXPECT_FALSE(transaction.CommitPlaybackResumed());
+  EXPECT_FALSE(transaction.CommitPlaybackResumed(0));
   EXPECT_EQ(transaction.GetActiveToken(), 0u);
   EXPECT_TRUE(transaction.CanMutateProfile());
+}
+
+TEST(TestJumpgatePlaybackAuthority, TokenlessResumeCannotBindToActivePlayback)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto admission = transaction.CommitAdmission(10);
+  ASSERT_TRUE(admission);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(10, admission->token));
+
+  EXPECT_FALSE(transaction.CommitPlaybackResumed(0));
+  EXPECT_TRUE(transaction.CommitPlaybackResumed(admission->token));
 }
 
 TEST(TestJumpgatePlaybackAuthority, CanceledPendingAdmissionAllowsProfileMutation)
@@ -526,4 +539,175 @@ TEST(TestJumpgatePlaybackAuthority, NeverStartedFailureCancelsOnlyExactPendingAd
     EXPECT_EQ(oldTerminal->generation, oldPlayback.generation);
     EXPECT_TRUE(transaction.CanMutateProfile());
   }
+}
+
+TEST(TestJumpgatePlaybackAuthority, CancelPendingAdmissionsDrainsOnlyMatchingGeneration)
+{
+  CJumpgatePlaybackAuthority authority;
+  CJumpgatePlaybackAuthority::Event first;
+  CJumpgatePlaybackAuthority::Event second;
+  CJumpgatePlaybackAuthority::Event other;
+  {
+    auto transaction = authority.BeginTransaction();
+    first = *transaction.CommitAdmission(131);
+    other = *transaction.CommitAdmission(132);
+    second = *transaction.CommitAdmission(131);
+
+    const auto canceled = transaction.CancelPendingAdmissions(131);
+    ASSERT_EQ(canceled.size(), 2U);
+    EXPECT_EQ(canceled[0].token, first.token);
+    EXPECT_EQ(canceled[1].token, second.token);
+    EXPECT_FALSE(transaction.CancelPendingAdmissionByToken(first.token));
+    EXPECT_FALSE(transaction.CancelPendingAdmissionByToken(second.token));
+    EXPECT_TRUE(transaction.CancelPendingAdmissionByToken(other.token));
+  }
+}
+
+TEST(TestJumpgatePlaybackAuthority, BackStyleDrainLeavesActivePredecessorExact)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto active = transaction.CommitAdmission(141);
+  ASSERT_TRUE(active);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(141, active->token));
+  const auto second = transaction.CommitAdmission(141);
+  const auto third = transaction.CommitAdmission(141);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(third);
+
+  const auto canceled = transaction.CancelPendingAdmissions(141);
+  ASSERT_EQ(canceled.size(), 2U);
+  EXPECT_EQ(canceled[0].token, second->token);
+  EXPECT_EQ(canceled[1].token, third->token);
+  EXPECT_EQ(transaction.GetActiveToken(), active->token);
+  ASSERT_TRUE(transaction.GetActiveEvent());
+  EXPECT_EQ(transaction.GetActiveEvent()->generation, active->generation);
+  EXPECT_FALSE(transaction.CommitPlaybackStarted(141, second->token));
+  EXPECT_FALSE(transaction.CommitPlaybackStarted(141, third->token));
+
+  const auto terminal = transaction.CommitPlaybackTerminal(active->token, true);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->token, active->token);
+  EXPECT_TRUE(transaction.CanMutateProfile());
+  EXPECT_FALSE(transaction.GetActiveEvent());
+}
+
+TEST(TestJumpgatePlaybackAuthority, BackResolutionStopsStartWhenCancellationWins)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto admission = transaction.CommitAdmission(142);
+  ASSERT_TRUE(admission);
+
+  const auto resolution = transaction.ResolveBack(142);
+  EXPECT_FALSE(resolution.active);
+  ASSERT_EQ(resolution.canceled.size(), 1U);
+  EXPECT_EQ(resolution.canceled.front().token, admission->token);
+  EXPECT_FALSE(transaction.CommitPlaybackStarted(142, admission->token));
+}
+
+TEST(TestJumpgatePlaybackAuthority, BackResolutionTargetsExactStartWhenActivationWins)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto admission = transaction.CommitAdmission(143);
+  ASSERT_TRUE(admission);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(143, admission->token));
+
+  const auto resolution = transaction.ResolveBack(143);
+  ASSERT_TRUE(resolution.active);
+  EXPECT_EQ(resolution.active->token, admission->token);
+  EXPECT_TRUE(resolution.canceled.empty());
+}
+
+TEST(TestJumpgatePlaybackAuthority, BackResolutionSeparatesPredecessorFromCurrentPendingOwner)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto predecessor = transaction.CommitAdmission(144);
+  ASSERT_TRUE(predecessor);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(144, predecessor->token));
+  const auto replacement = transaction.CommitAdmission(145);
+  ASSERT_TRUE(replacement);
+
+  const auto resolution = transaction.ResolveBack(145);
+  ASSERT_TRUE(resolution.active);
+  EXPECT_EQ(resolution.active->token, predecessor->token);
+  EXPECT_EQ(resolution.active->generation, predecessor->generation);
+  ASSERT_EQ(resolution.canceled.size(), 1U);
+  EXPECT_EQ(resolution.canceled.front().token, replacement->token);
+}
+
+TEST(TestJumpgatePlaybackAuthority, BackResolutionRetargetsSameGenerationContinuation)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto first = transaction.CommitAdmission(146);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(146, first->token));
+  const auto continuation = transaction.CommitAdmission(146);
+  ASSERT_TRUE(continuation);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(146, continuation->token));
+
+  const auto resolution = transaction.ResolveBack(146);
+  ASSERT_TRUE(resolution.active);
+  EXPECT_EQ(resolution.active->token, continuation->token);
+  EXPECT_TRUE(resolution.canceled.empty());
+}
+
+TEST(TestJumpgatePlaybackAuthority, BackTerminatesGenerationAfterSupersededAttemptStops)
+{
+  CJumpgatePlaybackAuthority authority;
+  auto transaction = authority.BeginTransaction();
+  const auto first = transaction.CommitAdmission(147);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(transaction.CommitPlaybackStarted(147, first->token));
+  const auto continuation = transaction.CommitAdmission(147);
+  ASSERT_TRUE(continuation);
+
+  const auto stopped = transaction.CommitPlaybackTerminal(first->token, true);
+  ASSERT_TRUE(stopped);
+  EXPECT_TRUE(transaction.HasNewerPlayback(stopped->token));
+  const auto resolution = transaction.ResolveBack(147);
+  EXPECT_FALSE(resolution.active);
+  ASSERT_EQ(resolution.canceled.size(), 1U);
+  EXPECT_EQ(resolution.canceled.front().token, continuation->token);
+}
+
+TEST(TestJumpgatePlaybackAuthority, CancellationSelectionKeepsNewestSeparateFromOlderDispatch)
+{
+  const std::vector<CJumpgatePlaybackAuthority::Event> canceled{{201, 151}, {202, 151}};
+  const auto selection = SelectJumpgatePlaybackCancellation(canceled, 201);
+  ASSERT_TRUE(selection);
+  EXPECT_EQ(selection->newest.token, 202U);
+  ASSERT_TRUE(selection->dispatched);
+  EXPECT_EQ(selection->dispatched->token, 201U);
+
+  const auto undispatched = SelectJumpgatePlaybackCancellation(canceled, 999);
+  ASSERT_TRUE(undispatched);
+  EXPECT_EQ(undispatched->newest.token, 202U);
+  EXPECT_FALSE(undispatched->dispatched);
+  EXPECT_FALSE(SelectJumpgatePlaybackCancellation({}, 201));
+}
+
+TEST(TestJumpgatePlaybackStopMarker, EarlyCallbackMismatchPreservesExactLateStop)
+{
+  CJumpgatePlaybackStopMarker marker;
+  ASSERT_TRUE(marker.Set(161, 301));
+  EXPECT_FALSE(marker.ConsumeIfMatches(161, 300));
+  EXPECT_FALSE(marker.ConsumeIfMatches(160, 301));
+  EXPECT_TRUE(marker.Matches(161, 301));
+  EXPECT_TRUE(marker.ConsumeIfMatches(161, 301));
+  EXPECT_FALSE(marker.Matches(161, 301));
+}
+
+TEST(TestJumpgatePlaybackStopMarker, PayloadCancellationClearsOnlyItsExactMarker)
+{
+  CJumpgatePlaybackStopMarker marker;
+  EXPECT_FALSE(marker.Set(0, 301));
+  ASSERT_TRUE(marker.Set(162, 302));
+  EXPECT_FALSE(marker.ClearToken(301));
+  EXPECT_TRUE(marker.Matches(162, 302));
+  EXPECT_TRUE(marker.ClearToken(302));
+  EXPECT_FALSE(marker.ClearToken(302));
 }
